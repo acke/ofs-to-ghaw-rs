@@ -1,0 +1,43 @@
+# ofs-to-ghaw-rs
+
+Rust implementation of the [Open Factory Spec (v0.2.0)](https://github.com/warpdotdev/open-factory-spec) to [GitHub Agentic Workflows (`gh-aw`)](https://github.github.com/gh-aw/) compiler. (Go version: [acke/ofs-to-ghaw](https://github.com/acke/ofs-to-ghaw).)
+
+## Install
+
+```bash
+cargo install --git https://github.com/acke/ofs-to-ghaw-rs
+```
+
+Or build from source:
+
+```bash
+cargo build --release
+```
+
+## Quickstart
+
+```bash
+# Validate an Open Factory Spec directory
+ofs-to-ghaw validate ./examples/acme-factory
+
+# Compile to .github/workflows/*.md (+ optional scorers and gh aw compile)
+ofs-to-ghaw compile --out .github/workflows --scorers ./examples/acme-factory
+ofs-to-ghaw compile --out .github/workflows --scorers --gh-aw-compile ./examples/acme-factory
+```
+
+## Coverage
+
+Supports `factory.yaml` (v0.2.0), `workers/` + worker-scoped `skills/` (OFS §4 inheritance & shadowing), `automations/`, `stages/` + `blueprint` (stages, transitions, human gates), `runners/`, `webhooks/`, `scorers/`, `mcpServers`, `networkPolicy`, and `x-gh-aw:` extensions.
+
+## Testing
+
+```bash
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+When `gh` and `github/gh-aw` are installed, `end_to_end_gh_aw_compile` runs real `gh aw compile` on all generated workflows from `examples/acme-factory`.
+
+## License
+
+MIT
