@@ -607,10 +607,7 @@ impl FactoryBundle {
             .as_ref()
             .or(self.factory.agent_defaults.as_ref())
         {
-            if let Some(m) = &wd.model {
-                model = Some(m.clone());
-            }
-            harness = merge_harness(harness, wd.harness.as_ref());
+            (model, harness) = override_model(model, harness, wd.model.as_ref(), wd.harness.as_ref());
             if let Some(r) = &wd.runner {
                 runner_name = Some(r.clone());
             }
@@ -632,10 +629,7 @@ impl FactoryBundle {
         };
 
         if let Some(w) = &worker {
-            if let Some(m) = &w.model {
-                model = Some(m.clone());
-            }
-            harness = merge_harness(harness, w.harness.as_ref());
+            (model, harness) = override_model(model, harness, w.model.as_ref(), w.harness.as_ref());
             if let Some(r) = &w.runner {
                 runner_name = Some(r.clone());
             }
@@ -651,10 +645,7 @@ impl FactoryBundle {
             x_gh_aw = merge_ghaw(&x_gh_aw, w.x_gh_aw.as_ref());
         }
 
-        if let Some(m) = &a.model {
-            model = Some(m.clone());
-        }
-        harness = merge_harness(harness, a.harness.as_ref());
+        (model, harness) = override_model(model, harness, a.model.as_ref(), a.harness.as_ref());
         if let Some(r) = &a.runner {
             runner_name = Some(r.clone());
         }
@@ -713,10 +704,7 @@ impl FactoryBundle {
 
 
         if let Some(sd) = &self.factory.scorer_defaults {
-            if let Some(m) = &sd.model {
-                model = Some(m.clone());
-            }
-            harness = merge_harness(harness, sd.harness.as_ref());
+            (model, harness) = override_model(model, harness, sd.model.as_ref(), sd.harness.as_ref());
             if let Some(r) = &sd.runner {
                 runner_name = Some(r.clone());
             }
@@ -729,9 +717,7 @@ impl FactoryBundle {
             x_gh_aw = merge_ghaw(&x_gh_aw, sd.x_gh_aw.as_ref());
         }
 
-        if let Some(m) = &sc.model {
-            model = Some(m.clone());
-        }
+        (model, harness) = override_model(model, harness, sc.model.as_ref(), None);
         if let Some(r) = &sc.runner {
             runner_name = Some(r.clone());
         }
@@ -746,6 +732,9 @@ impl FactoryBundle {
         let runner = runner_name
             .as_ref()
             .and_then(|n| self.runners.get(n).cloned());
+        if let Some(r) = &runner {
+            x_gh_aw = merge_ghaw(&x_gh_aw, r.x_gh_aw.as_ref());
+        }
 
         EffectiveConfig {
             worker: None,
@@ -901,6 +890,21 @@ pub fn has_errors(issues: &[Issue]) -> bool {
     issues.iter().any(|i| i.severity == "error")
 }
 
+/// Applies one level's model or harness to the inherited selection. They are mutually
+/// exclusive: model replaces an inherited harness, and harness an inherited model.
+fn override_model(
+    model: Option<String>,
+    harness: Option<HarnessConfig>,
+    over_model: Option<&String>,
+    over: Option<&HarnessConfig>,
+) -> (Option<String>, Option<HarnessConfig>) {
+    match (over_model, over) {
+        (Some(m), _) => (Some(m.clone()), over.cloned()),
+        (None, Some(_)) => (None, merge_harness(harness, over)),
+        (None, None) => (model, harness),
+    }
+}
+
 fn merge_harness(base: Option<HarnessConfig>, over: Option<&HarnessConfig>) -> Option<HarnessConfig> {
     let Some(o) = over else {
         return base;
@@ -908,8 +912,7 @@ fn merge_harness(base: Option<HarnessConfig>, over: Option<&HarnessConfig>) -> O
     let mut out = base.unwrap_or_default();
     if let Some(t) = &o.harness_type {
         if out.harness_type.as_ref().is_some_and(|b| !b.eq_ignore_ascii_case(t)) {
-            out.model = None;
-            out.auth = None;
+            out = HarnessConfig::default();
         }
         out.harness_type = Some(t.clone());
     }
