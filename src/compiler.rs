@@ -49,6 +49,32 @@ pub struct GeneratedFile {
 pub struct CompileResult {
     pub files: Vec<GeneratedFile>,
     pub diagnostics: Vec<Diagnostic>,
+    pub skipped: Vec<Skipped>,
+}
+
+/// An automation or scorer that was not generated, and why.
+#[derive(Debug, Clone)]
+pub struct Skipped {
+    pub source: String,
+    pub reason: String,
+    /// Where the file would have been written.
+    pub rel_path: String,
+}
+
+/// Explains why an automation or scorer is not generated, or returns `None` if it is.
+/// Generation is opt-in through x-gh-aw.enabled.
+fn skip_reason(ext: &Mapping, target: Option<&str>) -> Result<Option<String>> {
+    let enabled = match ext.get("enabled") {
+        None => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(v) => bail!("x-gh-aw.enabled must be true or false, got {v:?}"),
+    };
+    Ok(match (enabled, target.filter(|t| !t.is_empty())) {
+        (Some(true), _) => None,
+        (_, Some(target)) => Some(format!("x-target: {target}")),
+        (Some(false), None) => Some("x-gh-aw.enabled is false".into()),
+        (None, None) => Some("no target. Set x-gh-aw.enabled: true to generate it, or x-target to name what runs it".into()),
+    })
 }
 
 pub fn compile(bundle: &FactoryBundle, opts: &Options) -> Result<CompileResult> {
@@ -74,11 +100,17 @@ pub fn compile(bundle: &FactoryBundle, opts: &Options) -> Result<CompileResult> 
 
     let mut workflow_names = Vec::new();
     for (slug, auto) in &bundle.automations {
-        if auto.enabled == Some(false) {
-            res.diagnostics.push(Diagnostic {
-                level: "info",
-                source: slug.clone(),
-                message: "automation has enabled: false; skipped".into(),
+        let reason = if auto.enabled == Some(false) {
+            Some("enabled is false".into())
+        } else {
+            skip_reason(&bundle.resolve_automation(auto).x_gh_aw, auto.x_target.as_deref())
+                .with_context(|| format!("automation {slug}"))?
+        };
+        if let Some(reason) = reason {
+            res.skipped.push(Skipped {
+                source: format!("automation {slug}"),
+                reason,
+                rel_path: format!("{}{slug}.md", opts.prefix),
             });
             continue;
         }
@@ -89,7 +121,18 @@ pub fn compile(bundle: &FactoryBundle, opts: &Options) -> Result<CompileResult> 
     }
 
     if opts.include_scorers {
-        for sc in bundle.scorers.values() {
+        for (slug, sc) in &bundle.scorers {
+            let ext = bundle.resolve_scorer(sc).x_gh_aw;
+            if let Some(reason) = skip_reason(&ext, sc.x_target.as_deref())
+                .with_context(|| format!("scorer {slug}"))?
+            {
+                res.skipped.push(Skipped {
+                    source: format!("scorer {slug}"),
+                    reason,
+                    rel_path: format!("{}scorer-{slug}.md", opts.prefix),
+                });
+                continue;
+            }
             let (gf, diags) = compile_scorer(bundle, sc, &workflow_names, opts)?;
             res.files.push(gf);
             res.diagnostics.extend(diags);
@@ -653,10 +696,10 @@ fn has_write_output(so: &Mapping) -> bool {
 }
 
 /// Overlays x-gh-aw on the compiled frontmatter. compile_engine has already resolved
-/// engine; fork-guard and protected-files are compiler settings.
+/// engine; enabled, fork-guard and protected-files are compiler settings.
 fn apply_extension(fm: &Mapping, ext: &Mapping) -> Mapping {
     let mut ext = ext.clone();
-    for k in ["engine", "fork-guard", "protected-files"] {
+    for k in ["enabled", "engine", "fork-guard", "protected-files"] {
         ext.remove(k);
     }
     merge_ghaw(fm, Some(&ext))

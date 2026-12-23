@@ -25,6 +25,23 @@ ofs-to-ghaw compile --out .github/workflows --scorers ./examples/acme-factory
 ofs-to-ghaw compile --out .github/workflows --scorers --gh-aw-compile ./examples/acme-factory
 ```
 
+## Choosing what to generate
+
+A factory can hold automations that other tools run, so nothing is generated until you opt in:
+
+```yaml
+x-gh-aw:
+  enabled: true
+```
+
+Set it on one automation or scorer, or in `factory.yaml` to include everything and `enabled: false` on the exceptions. Use `x-target: <name>` to record what runs an automation instead. `compile` lists everything it skipped:
+
+```text
+skipped 2:
+  automation slack-digest: x-target: warp
+  automation triage: no target. Set x-gh-aw.enabled: true to generate it, or x-target to name what runs it
+```
+
 ## Coverage
 
 Supports `factory.yaml` (v0.2.0), `workers/` + worker-scoped `skills/` (OFS §4 inheritance & shadowing), `automations/`, `stages/` + `blueprint` (stages, transitions, human gates), `runners/`, `webhooks/`, `scorers/`, `mcpServers`, `networkPolicy`, `harness.auth`, and any `gh-aw` frontmatter key under `x-gh-aw:`. Settings that cannot be applied produce a warning.
