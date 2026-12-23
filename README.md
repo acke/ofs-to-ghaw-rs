@@ -27,7 +27,9 @@ ofs-to-ghaw compile --out .github/workflows --scorers --gh-aw-compile ./examples
 
 ## Coverage
 
-Supports `factory.yaml` (v0.2.0), `workers/` + worker-scoped `skills/` (OFS §4 inheritance & shadowing), `automations/`, `stages/` + `blueprint` (stages, transitions, human gates), `runners/`, `webhooks/`, `scorers/`, `mcpServers`, `networkPolicy`, and `x-gh-aw:` extensions.
+Supports `factory.yaml` (v0.2.0), `workers/` + worker-scoped `skills/` (OFS §4 inheritance & shadowing), `automations/`, `stages/` + `blueprint` (stages, transitions, human gates), `runners/`, `webhooks/`, `scorers/`, `mcpServers`, `networkPolicy`, `harness.auth`, and any `gh-aw` frontmatter key under `x-gh-aw:`. Settings that cannot be applied produce a warning.
+
+Not supported: `extends`. A factory that uses it fails to load; use the Go version.
 
 ## Testing
 
