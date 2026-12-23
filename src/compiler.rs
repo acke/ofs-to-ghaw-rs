@@ -1,5 +1,5 @@
-use crate::ofs::{Automation, Blueprint, BlueprintStage, EffectiveConfig, FactoryBundle, McpServerEntry, NetworkPolicy, Scorer, StageFile};
-use anyhow::{Context, Result};
+use crate::ofs::{Automation, Blueprint, BlueprintStage, EffectiveConfig, FactoryBundle, McpServerEntry, NetworkPolicy, Scorer, StageFile, merge_ghaw};
+use anyhow::{Context, Result, bail};
 use serde_yaml::{Mapping, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -112,6 +112,8 @@ pub fn write_files(out_dir: &Path, files: &[GeneratedFile]) -> Result<()> {
     Ok(())
 }
 
+const SAME_REPO_PR: &str = "github.event.pull_request.head.repo.full_name == github.repository";
+
 struct TriggerCompiled {
     on: Mapping,
     if_expr: Option<String>,
@@ -119,178 +121,185 @@ struct TriggerCompiled {
     diagnostics: Vec<Diagnostic>,
 }
 
+/// The `if:` contribution of one trigger: the event it fires on and its filter conditions.
+#[derive(Default)]
+struct TriggerGuard {
+    event: String,
+    conds: Vec<String>,
+}
+
+impl TriggerGuard {
+    /// Requires one of `labels`: the label just added for "labeled" events, otherwise
+    /// any label already on the subject.
+    fn add_labels(&mut self, labels: &[String], action: &str, subject: &str) {
+        if labels.is_empty() {
+            return;
+        }
+        self.conds.push(any_of(labels, |l| {
+            if action == "labeled" {
+                format!("github.event.label.name == '{l}'")
+            } else {
+                format!("contains({subject}.labels.*.name, '{l}')")
+            }
+        }));
+    }
+}
+
+fn pr_action(event: &str) -> Option<&'static str> {
+    Some(match event {
+        "pull_request_opened" => "opened",
+        "pull_request_ready_for_review" => "ready_for_review",
+        "pull_request_synchronize" | "pull_request_updated" => "synchronize",
+        "pull_request_labeled" => "labeled",
+        "pull_request_closed" | "pull_request_merged" => "closed",
+        _ => return None,
+    })
+}
+
+fn issue_action(event: &str) -> Option<&'static str> {
+    Some(match event {
+        "issue_created" | "issue_opened" => "opened",
+        "issue_labeled" => "labeled",
+        _ => return None,
+    })
+}
+
 fn compile_triggers(a: &Automation, fork_guard: bool) -> TriggerCompiled {
     let mut on = Mapping::new();
-    let mut if_clauses: Vec<String> = Vec::new();
     let mut diagnostics = Vec::new();
-
-    if a.triggers.is_empty() {
-        on.insert(v_str("workflow_dispatch"), Value::Mapping(Mapping::new()));
-        return TriggerCompiled {
-            on,
-            if_expr: None,
-            is_pr: false,
-            diagnostics,
-        };
-    }
-
-    if a.triggers.len() == 1 {
-        let t = &a.triggers[0];
-        if t.provider == "github"
-            && t.event == "pull_request_labeled"
-            && let Some(lbl) = filter_str(&t.filter, "label")
-        {
-            let mut lc = Mapping::new();
-            lc.insert(v_str("name"), v_str(lbl));
-            lc.insert(v_str("events"), v_str_seq(&["pull_request"]));
-            on.insert(v_str("label_command"), Value::Mapping(lc));
-            if fork_guard {
-                if_clauses.push("github.event.pull_request.head.repo.full_name == github.repository".into());
-            }
-            return TriggerCompiled {
-                on,
-                if_expr: join_if(&if_clauses),
-                is_pr: true,
-                diagnostics,
-            };
-        }
-    }
-
     let mut is_pr = false;
     let mut pr_types: Vec<String> = Vec::new();
     let mut pr_paths: Vec<String> = Vec::new();
     let mut issue_types: Vec<String> = Vec::new();
     let mut schedules: Vec<Value> = Vec::new();
     let mut dispatch_types: Vec<String> = Vec::new();
+    let mut guards: Vec<TriggerGuard> = Vec::new();
 
     for t in &a.triggers {
+        let mut g = TriggerGuard::default();
+        let mut used: Vec<&str> = Vec::new();
+
         match t.provider.as_str() {
             "github" => {
-                match t.event.as_str() {
-                    "pull_request_opened" => {
-                        push_unique(&mut pr_types, "opened");
-                        is_pr = true;
-                    }
-                    "pull_request_ready_for_review" => {
-                        push_unique(&mut pr_types, "ready_for_review");
-                        is_pr = true;
-                    }
-                    "pull_request_synchronize" | "pull_request_updated" => {
-                        push_unique(&mut pr_types, "synchronize");
-                        is_pr = true;
-                    }
-                    "pull_request_labeled" => {
-                        push_unique(&mut pr_types, "labeled");
-                        is_pr = true;
-                        if let Some(lbl) = filter_str(&t.filter, "label") {
-                            if_clauses.push(format!(
-                                "github.event.label.name == '{}'",
-                                lbl.replace('\'', "''")
-                            ));
-                        }
-                    }
-                    "pull_request_closed" => {
-                        push_unique(&mut pr_types, "closed");
-                        is_pr = true;
-                    }
-                    "pull_request_merged" => {
-                        push_unique(&mut pr_types, "closed");
-                        is_pr = true;
-                        if_clauses.push("github.event.pull_request.merged == true".into());
-                    }
-                    "issue_created" | "issue_opened" => push_unique(&mut issue_types, "opened"),
-                    "issue_labeled" => {
-                        push_unique(&mut issue_types, "labeled");
-                        if let Some(lbl) = filter_str(&t.filter, "label") {
-                            if_clauses.push(format!(
-                                "github.event.label.name == '{}'",
-                                lbl.replace('\'', "''")
-                            ));
-                        }
-                    }
-                    "issue_comment_created" => {
-                        let mut m = Mapping::new();
-                        m.insert(v_str("types"), v_str_seq(&["created"]));
-                        on.insert(v_str("issue_comment"), Value::Mapping(m));
-                    }
-                    "push" => {
-                        let mut m = Mapping::new();
-                        let branches = filter_str_vec(&t.filter, "branches");
-                        if !branches.is_empty() {
-                            m.insert(v_str("branches"), v_strings(&branches));
-                        }
-                        let paths = filter_str_vec(&t.filter, "paths");
-                        if !paths.is_empty() {
-                            m.insert(v_str("paths"), v_strings(&paths));
-                        }
-                        on.insert(v_str("push"), Value::Mapping(m));
-                    }
-                    "release_published" => {
-                        let mut m = Mapping::new();
-                        m.insert(v_str("types"), v_str_seq(&["published"]));
-                        on.insert(v_str("release"), Value::Mapping(m));
-                    }
-                    "workflow_run_completed" => {
-                        let mut m = Mapping::new();
-                        m.insert(v_str("types"), v_str_seq(&["completed"]));
-                        let branches = filter_str_vec(&t.filter, "branches");
-                        if branches.is_empty() {
-                            m.insert(v_str("branches"), v_str_seq(&["main"]));
-                        } else {
-                            m.insert(v_str("branches"), v_strings(&branches));
-                        }
-                        let wfs = filter_str_vec(&t.filter, "workflows");
-                        if !wfs.is_empty() {
-                            m.insert(v_str("workflows"), v_strings(&wfs));
-                        }
-                        on.insert(v_str("workflow_run"), Value::Mapping(m));
-                    }
-                    other => {
-                        push_unique(&mut dispatch_types, &format!("github-{}", sanitize_event(other)));
-                        diagnostics.push(Diagnostic {
-                            level: "warning",
-                            source: a.slug.clone(),
-                            message: format!("unmapped GitHub event {other:?} compiled to repository_dispatch"),
-                        });
-                    }
+                let repos = filter_str_vec(&t.filter, "repos");
+                if !repos.is_empty() {
+                    used.push("repos");
+                    g.conds.push(any_of(&repos, |r| format!("github.repository == '{r}'")));
                 }
-                if is_pr {
-                    for p in filter_str_vec(&t.filter, "paths") {
-                        push_unique(&mut pr_paths, &p);
+                let (labels, label_key) = label_filter(&t.filter);
+
+                if let Some(action) = pr_action(&t.event) {
+                    is_pr = true;
+                    used.push(label_key);
+                    g.event = format!("github.event_name == 'pull_request' && github.event.action == '{action}'");
+                    if fork_guard {
+                        g.conds.push(SAME_REPO_PR.into());
+                    }
+                    if t.event == "pull_request_merged" {
+                        g.conds.push("github.event.pull_request.merged == true".into());
+                    }
+                    let paths = filter_str_vec(&t.filter, "paths");
+                    if !paths.is_empty() {
+                        used.push("paths");
+                    }
+                    for p in &paths {
+                        push_unique(&mut pr_paths, p);
+                    }
+                    // A lone label trigger is gh-aw's idiomatic label_command.
+                    if a.triggers.len() == 1 && action == "labeled" && !labels.is_empty() && paths.is_empty() {
+                        let name = if labels.len() == 1 { v_str(&labels[0]) } else { v_strings(&labels) };
+                        let mut lc = Mapping::new();
+                        lc.insert(v_str("name"), name);
+                        lc.insert(v_str("events"), v_str_seq(&["pull_request"]));
+                        on.insert(v_str("label_command"), Value::Mapping(lc));
+                    } else {
+                        push_unique(&mut pr_types, action);
+                        g.add_labels(&labels, action, "github.event.pull_request");
+                    }
+                } else if let Some(action) = issue_action(&t.event) {
+                    used.push(label_key);
+                    push_unique(&mut issue_types, action);
+                    g.event = format!("github.event_name == 'issues' && github.event.action == '{action}'");
+                    g.add_labels(&labels, action, "github.event.issue");
+                } else {
+                    // Events configured by an `on:` block plus the filters it takes natively.
+                    let (name, types, native): (&str, &[&str], &[&str]) = match t.event.as_str() {
+                        "issue_comment_created" => ("issue_comment", &["created"], &[]),
+                        "push" => ("push", &[], &["branches", "paths"]),
+                        "release_published" => ("release", &["published"], &[]),
+                        "workflow_run_completed" => ("workflow_run", &["completed"], &["workflows", "branches"]),
+                        _ => ("", &[], &[]),
+                    };
+                    if name.is_empty() {
+                        let ev_type = format!("github-{}", sanitize_event(&t.event));
+                        push_unique(&mut dispatch_types, &ev_type);
+                        g.event = dispatch_event(&ev_type);
+                        diagnostics.push(warning(&a.slug, format!("unmapped GitHub event {:?} compiled to repository_dispatch", t.event)));
+                    } else {
+                        let mut m = Mapping::new();
+                        if !types.is_empty() {
+                            m.insert(v_str("types"), v_str_seq(types));
+                        }
+                        if name == "workflow_run" {
+                            m.insert(v_str("branches"), v_str_seq(&["main"]));
+                        }
+                        for key in native {
+                            let values = filter_str_vec(&t.filter, key);
+                            if !values.is_empty() {
+                                used.push(key);
+                                m.insert(v_str(key), v_strings(&values));
+                            }
+                        }
+                        on.insert(v_str(name), Value::Mapping(m));
+                        g.event = format!("github.event_name == '{name}'");
+                        if name == "issue_comment" {
+                            used.push(label_key);
+                            g.add_labels(&labels, "created", "github.event.issue");
+                        }
                     }
                 }
             }
             "schedule" => {
+                g.event = "github.event_name == 'schedule'".into();
                 if let Some(sched) = &t.schedule
                     && !sched.cron.trim().is_empty()
                 {
                     let mut m = Mapping::new();
                     m.insert(v_str("cron"), v_str(&sched.cron));
-                    schedules.push(Value::Mapping(m));
-                    if let Some(tz) = &sched.timezone
-                        && tz.to_uppercase() != "UTC"
-                    {
-                        diagnostics.push(Diagnostic {
-                            level: "warning",
-                            source: a.slug.clone(),
-                            message: format!("GitHub Actions cron runs in UTC; OFS schedule.timezone {tz:?} must be adjusted manually"),
-                        });
+                    if let Some(tz) = sched.timezone.as_deref().filter(|tz| !tz.is_empty()) {
+                        m.insert(v_str("timezone"), v_str(tz));
                     }
+                    schedules.push(Value::Mapping(m));
                 }
             }
             other => {
                 let ev_type = match filter_str(&t.filter, "webhook") {
-                    Some(wh) => format!("webhook-{}", sanitize_event(wh)),
+                    Some(wh) => {
+                        used.push("webhook");
+                        format!("webhook-{}", sanitize_event(wh))
+                    }
                     None => format!("{}-{}", sanitize_event(other), sanitize_event(&t.event)),
                 };
                 push_unique(&mut dispatch_types, &ev_type);
+                g.event = dispatch_event(&ev_type);
                 diagnostics.push(Diagnostic {
                     level: "info",
                     source: a.slug.clone(),
-                    message: format!("external trigger {other}/{} compiled to repository_dispatch ({ev_type:?}) + workflow_dispatch", t.event),
+                    message: format!("external trigger {other}/{} compiled to repository_dispatch (type {ev_type:?}) + workflow_dispatch; relay external webhooks to GitHub repository_dispatch", t.event),
                 });
             }
         }
+
+        for key in t.filter.keys().filter(|k| !used.contains(&k.as_str())) {
+            diagnostics.push(warning(
+                &a.slug,
+                format!(
+                    "trigger {}/{}: filter {key:?} is not supported and is ignored, so the workflow fires more often than declared",
+                    t.provider, t.event
+                ),
+            ));
+        }
+        guards.push(g);
     }
 
     if !pr_types.is_empty() {
@@ -314,19 +323,88 @@ fn compile_triggers(a: &Automation, fork_guard: bool) -> TriggerCompiled {
         m.insert(v_str("types"), v_strings(&dispatch_types));
         on.insert(v_str("repository_dispatch"), Value::Mapping(m));
         on.insert(v_str("workflow_dispatch"), Value::Mapping(Mapping::new()));
+        if guards.len() > 1 {
+            guards.push(TriggerGuard {
+                event: "github.event_name == 'workflow_dispatch'".into(),
+                conds: Vec::new(),
+            });
+        }
     }
     if on.is_empty() {
         on.insert(v_str("workflow_dispatch"), Value::Mapping(Mapping::new()));
     }
-    if is_pr && fork_guard {
-        if_clauses.insert(0, "github.event.pull_request.head.repo.full_name == github.repository".into());
-    }
 
     TriggerCompiled {
         on,
-        if_expr: join_if(&if_clauses),
+        if_expr: join_guards(&guards),
         is_pr,
         diagnostics,
+    }
+}
+
+/// ORs triggers together, so one trigger's filter never blocks another.
+fn join_guards(guards: &[TriggerGuard]) -> Option<String> {
+    if guards.iter().all(|g| g.conds.is_empty()) {
+        return None;
+    }
+    let expr = if let [only] = guards {
+        only.conds.join(" && ")
+    } else {
+        let clauses: Vec<String> = guards
+            .iter()
+            .map(|g| {
+                let parts: Vec<&str> = std::iter::once(g.event.as_str())
+                    .chain(g.conds.iter().map(String::as_str))
+                    .collect();
+                format!("({})", parts.join(" && "))
+            })
+            .collect();
+        clauses.join(" || ")
+    };
+    Some(format!("${{{{ {expr} }}}}"))
+}
+
+fn dispatch_event(ev_type: &str) -> String {
+    format!(
+        "github.event_name == 'repository_dispatch' && github.event.action == '{}'",
+        ev_type.replace('\'', "''")
+    )
+}
+
+/// Renders a condition per value, quotes escaped, ORed together.
+fn any_of(values: &[String], render: impl Fn(&str) -> String) -> String {
+    let parts: Vec<String> = values.iter().map(|v| render(&v.replace('\'', "''"))).collect();
+    if let [only] = parts.as_slice() {
+        return only.clone();
+    }
+    format!("({})", parts.join(" || "))
+}
+
+/// Reads `label: x`, `labels: [x]`, or `labels: {in: [x]}` and returns the labels with
+/// the filter key they came from.
+fn label_filter(filter: &BTreeMap<String, Value>) -> (Vec<String>, &'static str) {
+    for key in ["label", "labels"] {
+        let labels = filter_str_vec(filter, key);
+        if !labels.is_empty() {
+            return (labels, key);
+        }
+    }
+    if let Some(Value::Mapping(m)) = filter.get("labels")
+        && m.len() == 1
+    {
+        let labels = m.get("in").map(str_vec).unwrap_or_default();
+        if !labels.is_empty() {
+            return (labels, "labels");
+        }
+    }
+    (Vec::new(), "")
+}
+
+fn warning(source: &str, message: String) -> Diagnostic {
+    Diagnostic {
+        level: "warning",
+        source: source.into(),
+        message,
     }
 }
 
@@ -343,12 +421,15 @@ fn compile_engine(source: &str, eff: &EffectiveConfig, default_engine: &str) -> 
     let mut diagnostics = Vec::new();
     let mut needs_threat_engine = false;
 
-    if !eff.x_gh_aw.engine.is_empty() {
-        for (k, v) in &eff.x_gh_aw.engine {
-            engine.insert(v_str(k), v.clone());
-        }
+    // An x-gh-aw.engine with its own id wins completely; without one it merges on top.
+    let overrides = match eff.x_gh_aw.get("engine") {
+        Some(Value::Mapping(m)) => m.clone(),
+        Some(Value::String(id)) => Mapping::from_iter([(v_str("id"), v_str(id))]),
+        _ => Mapping::new(),
+    };
+    if overrides.contains_key("id") {
         return EngineCompiled {
-            engine,
+            engine: overrides,
             extra_hosts,
             needs_threat_engine,
             diagnostics,
@@ -412,11 +493,65 @@ fn compile_engine(source: &str, eff: &EffectiveConfig, default_engine: &str) -> 
         needs_threat_engine = true;
     }
 
+    if let Some(auth) = eff.harness.as_ref().and_then(|h| h.auth.as_ref())
+        && !auth.is_empty()
+        && let Some(msg) = apply_auth(&mut engine, auth, engine_id, &model)
+    {
+        diagnostics.push(warning(source, msg));
+    }
+    engine.extend(overrides);
+
     EngineCompiled {
         engine,
         extra_hosts,
         needs_threat_engine,
         diagnostics,
+    }
+}
+
+/// Maps OFS harness.auth onto the engine. A named secret becomes the engine's credential
+/// variables; "environment" keeps gh-aw's default secrets. Auth without an OFS source is
+/// gh-aw's own engine.auth form. Returns a warning when auth is not applied.
+fn apply_auth(engine: &mut Mapping, auth: &Mapping, engine_id: &str, model: &str) -> Option<String> {
+    let Some(source) = auth.get("source") else {
+        engine.insert(v_str("auth"), Value::Mapping(auth.clone()));
+        return None;
+    };
+    if source.as_str() == Some("environment") {
+        return None;
+    }
+    let secret = auth.get("secretName").and_then(Value::as_str).unwrap_or("");
+    if source.as_str() != Some("secret") || secret.is_empty() {
+        return Some("harness.auth is not applied: it needs source: environment, or source: secret with a secretName".into());
+    }
+    let vars = credential_vars(engine_id, model);
+    if vars.is_empty() {
+        return Some(format!(
+            "harness.auth secret {secret:?} is not applied: no known credential variable for engine {engine_id} with model {model:?}; set x-gh-aw.engine.env"
+        ));
+    }
+    let env = engine
+        .entry(v_str("env"))
+        .or_insert_with(|| Value::Mapping(Mapping::new()));
+    if let Value::Mapping(env) = env {
+        for v in vars {
+            env.insert(v_str(v), v_str(&format!("${{{{ secrets.{secret} }}}}")));
+        }
+    }
+    None
+}
+
+/// Names the variables gh-aw reads an engine's API key from. Codex reads both of its
+/// variables, so setting one would leave the other on the default secret.
+fn credential_vars(engine_id: &str, model: &str) -> &'static [&'static str] {
+    // Pi picks its credential from the model's provider prefix.
+    let provider = model.split_once('/').map_or(model, |(p, _)| p);
+    match (engine_id, provider) {
+        ("claude", _) | ("pi", "anthropic") => &["ANTHROPIC_API_KEY"],
+        ("codex", _) | ("pi", "openai" | "codex" | "fireworks") => &["CODEX_API_KEY", "OPENAI_API_KEY"],
+        ("gemini", _) => &["GEMINI_API_KEY"],
+        ("copilot", _) => &["COPILOT_GITHUB_TOKEN"],
+        _ => &[],
     }
 }
 
@@ -461,7 +596,8 @@ fn compile_safe_outputs(eff: &EffectiveConfig, is_pr: bool, needs_threat: bool) 
         .and_then(|w| w.worker_role.as_deref())
         .unwrap_or("custom");
 
-    if eff.x_gh_aw.safe_outputs.is_empty() {
+    let explicit = eff.x_gh_aw.get("safe-outputs").and_then(Value::as_mapping);
+    if !explicit.is_some_and(has_write_output) {
         match role {
             "review" => {
                 so.insert(v_str("create-pull-request-review-comment"), kv_u64("max", 15));
@@ -494,10 +630,88 @@ fn compile_safe_outputs(eff: &EffectiveConfig, is_pr: bool, needs_threat: bool) 
         }
     }
 
-    for (k, v) in &eff.x_gh_aw.safe_outputs {
-        so.insert(v_str(k), v.clone());
-    }
+    so.extend(explicit.cloned().unwrap_or_default());
     so
+}
+
+/// Whether safe-outputs configures an actual write, as opposed to housekeeping settings.
+fn has_write_output(so: &Mapping) -> bool {
+    so.iter().any(|(k, v)| match k.as_str().unwrap_or_default() {
+        "threat-detection" | "noop" | "github-app" | "report-failure-as-issue" | "report-failed-jobs"
+        | "report-incomplete" | "report-missing-tool" | "report-missing-data" => false,
+        "create-issue" => v.as_bool() != Some(false),
+        _ => true,
+    })
+}
+
+/// Overlays x-gh-aw on the compiled frontmatter. compile_engine has already resolved
+/// engine; fork-guard and protected-files are compiler settings.
+fn apply_extension(fm: &Mapping, ext: &Mapping) -> Mapping {
+    let mut ext = ext.clone();
+    for k in ["engine", "fork-guard", "protected-files"] {
+        ext.remove(k);
+    }
+    merge_ghaw(fm, Some(&ext))
+}
+
+fn protected_files(ext: &Mapping) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    match ext.get("protected-files") {
+        None => {}
+        Some(Value::Sequence(list)) => {
+            for v in list {
+                let Some(p) = v.as_str() else {
+                    bail!("x-gh-aw.protected-files entries must be strings, got {v:?}");
+                };
+                push_unique(&mut out, p);
+            }
+        }
+        Some(v) => bail!("x-gh-aw.protected-files must be a list of path patterns, got {v:?}"),
+    }
+    Ok(out)
+}
+
+/// Warns about resolved OFS settings that the generated workflow does not apply.
+fn unmapped_settings(source: &str, eff: &EffectiveConfig) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    if let Some(level) = eff.harness.as_ref().and_then(|h| h.reasoning_level.as_ref()) {
+        diags.push(warning(source, format!("harness.reasoningLevel {level:?} is not applied")));
+    }
+    if !eff.secrets.is_empty() {
+        diags.push(warning(source, format!(
+            "secrets ({}) are not exposed to the agent; gh-aw wires engine credentials itself, reference others explicitly",
+            eff.secrets.join(", ")
+        )));
+    }
+    if !eff.required_repos.is_empty() {
+        let names: Vec<String> = eff
+            .required_repos
+            .iter()
+            .map(|r| format!("{}/{}", r.owner.as_deref().unwrap_or(""), r.name.as_deref().unwrap_or("")))
+            .collect();
+        diags.push(warning(source, format!("requiredRepos ({}) are not checked out", names.join(", "))));
+    }
+    if let Some(r) = &eff.runner {
+        let set = |m: &Option<Mapping>| m.as_ref().is_some_and(|m| !m.is_empty());
+        let ignored: Vec<&str> = [
+            ("platform.arch", r.platform.arch.is_some()),
+            ("platform.linux", set(&r.platform.linux)),
+            ("platform.mac", set(&r.platform.mac)),
+            ("instanceShape", set(&r.instance_shape)),
+            ("capabilities", set(&r.capabilities)),
+        ]
+        .into_iter()
+        .filter_map(|(name, ignored)| ignored.then_some(name))
+        .collect();
+        if !ignored.is_empty() {
+            diags.push(warning(source, format!(
+                "runner {}: {} not applied; set x-gh-aw.runs-on to pick a specific GitHub runner",
+                r.slug,
+                ignored.join(", ")
+            )));
+        }
+    }
+    diags
 }
 
 fn compile_automation(
@@ -508,12 +722,18 @@ fn compile_automation(
     let eff = bundle.resolve_automation(a);
     let mut diags = Vec::new();
 
-    let fork_guard = eff.x_gh_aw.fork_guard.unwrap_or(opts.fork_guard);
+    let fork_guard = match eff.x_gh_aw.get("fork-guard") {
+        None => opts.fork_guard,
+        Some(Value::Bool(b)) => *b,
+        Some(v) => bail!("automation {}: x-gh-aw.fork-guard must be true or false, got {v:?}", a.slug),
+    };
+    let protected = protected_files(&eff.x_gh_aw).with_context(|| format!("automation {}", a.slug))?;
     let trig = compile_triggers(a, fork_guard);
     diags.extend(trig.diagnostics);
 
     let eng = compile_engine(&a.slug, &eff, &opts.default_engine);
     diags.extend(eng.diagnostics);
+    diags.extend(unmapped_settings(&a.slug, &eff));
 
     let safe_out = compile_safe_outputs(&eff, trig.is_pr, eng.needs_threat_engine);
     let needs_edit = safe_out.contains_key(v_str("create-pull-request"))
@@ -539,7 +759,7 @@ fn compile_automation(
     fm.insert(v_str("description"), v_str(&desc));
     fm.insert(v_str("on"), Value::Mapping(trig.on));
 
-    if let Some(expr) = eff.x_gh_aw.if_expr.as_ref().or(trig.if_expr.as_ref()) {
+    if let Some(expr) = &trig.if_expr {
         fm.insert(v_str("if"), v_str(expr));
     }
 
@@ -549,36 +769,14 @@ fn compile_automation(
     if !trig.is_pr {
         perms.insert(v_str("issues"), v_str("read"));
     }
-    for (k, v) in &eff.x_gh_aw.permissions {
-        perms.insert(v_str(k), v_str(v));
-    }
     fm.insert(v_str("permissions"), Value::Mapping(perms));
 
-    if !eff.x_gh_aw.environment.is_empty() {
-        fm.insert(v_str("environment"), btree_to_value(&eff.x_gh_aw.environment));
-    }
-
-    let timeout = eff
-        .x_gh_aw
-        .timeout_minutes
-        .unwrap_or(if needs_edit { 45 } else { 30 });
+    let timeout = if needs_edit { 45 } else { 30 };
     fm.insert(v_str("timeout-minutes"), Value::Number(timeout.into()));
 
-    if let Some(credits) = eff.x_gh_aw.max_ai_credits {
-        fm.insert(v_str("max-ai-credits"), Value::Number(credits.into()));
-    }
-
-    if !eff.x_gh_aw.concurrency.is_empty() {
-        fm.insert(v_str("concurrency"), btree_to_value(&eff.x_gh_aw.concurrency));
-    } else {
-        let mut c = Mapping::new();
-        c.insert(v_str("job-discriminator"), v_str("${{ github.run_id }}"));
-        fm.insert(v_str("concurrency"), Value::Mapping(c));
-    }
-
-    if !eff.x_gh_aw.imports.is_empty() {
-        fm.insert(v_str("imports"), Value::Sequence(eff.x_gh_aw.imports.clone()));
-    }
+    let mut c = Mapping::new();
+    c.insert(v_str("job-discriminator"), v_str("${{ github.run_id }}"));
+    fm.insert(v_str("concurrency"), Value::Mapping(c));
 
     if let Some(runs_on) = resolve_runs_on(&eff)
         && runs_on != "ubuntu-latest"
@@ -617,9 +815,6 @@ fn compile_automation(
         tools.insert(v_str("edit"), Value::Null);
         tools.insert(v_str("bash"), Value::Bool(true));
     }
-    for (k, v) in &eff.x_gh_aw.tools {
-        tools.insert(v_str(k), v.clone());
-    }
     fm.insert(v_str("tools"), Value::Mapping(tools));
 
     let (mcp_map, mcp_hosts) = compile_mcp(&eff.mcp_servers);
@@ -629,24 +824,25 @@ fn compile_automation(
 
     let mut extra_hosts = eng.extra_hosts;
     extra_hosts.extend(mcp_hosts);
-    let (net_val, net_diags) = compile_network(&a.slug, eff.network_policy.as_ref(), &extra_hosts);
-    diags.extend(net_diags);
-    fm.insert(v_str("network"), net_val);
+    fm.insert(v_str("network"), compile_network(eff.network_policy.as_ref(), &extra_hosts));
 
     fm.insert(v_str("safe-outputs"), Value::Mapping(safe_out));
 
-    if !eff.x_gh_aw.jobs.is_empty() {
-        fm.insert(v_str("jobs"), btree_to_value(&eff.x_gh_aw.jobs));
-    }
+    let fm = apply_extension(&fm, &eff.x_gh_aw);
+    // Scorers reference workflows by name; gh-aw uses the H1 title unless name is set.
+    let wf_name = match fm.get("name").and_then(Value::as_str) {
+        Some(name) if !name.is_empty() => name.to_string(),
+        _ => title.clone(),
+    };
 
-    let body = render_automation_body(bundle, a, &eff, &title, trig.is_pr);
+    let body = render_automation_body(bundle, a, &eff, &title, trig.is_pr, &protected);
     let content = render_markdown(&fm, &body)?;
     Ok((
         GeneratedFile {
             rel_path: format!("{}{}.md", opts.prefix, a.slug),
             content,
         },
-        title,
+        wf_name,
         diags,
     ))
 }
@@ -658,7 +854,8 @@ fn compile_scorer(
     opts: &Options,
 ) -> Result<(GeneratedFile, Vec<Diagnostic>)> {
     let eff = bundle.resolve_scorer(sc);
-    let eng = compile_engine(&sc.slug, &eff, &opts.default_engine);
+    let mut eng = compile_engine(&sc.slug, &eff, &opts.default_engine);
+    eng.diagnostics.extend(unmapped_settings(&sc.slug, &eff));
 
     let mut on = Mapping::new();
     on.insert(v_str("workflow_dispatch"), Value::Mapping(Mapping::new()));
@@ -703,6 +900,7 @@ fn compile_scorer(
     so.insert(v_str("report-missing-tool"), kv_bool("create-issue", false));
     so.insert(v_str("report-missing-data"), kv_bool("create-issue", false));
     fm.insert(v_str("safe-outputs"), Value::Mapping(so));
+    let fm = apply_extension(&fm, &eff.x_gh_aw);
 
     let mut body = String::new();
     let _ = writeln!(body, "# Scorer: {}\n", sc.name);
@@ -731,11 +929,8 @@ fn compile_scorer(
 }
 
 fn resolve_runs_on(eff: &EffectiveConfig) -> Option<String> {
-    if let Some(r) = &eff.x_gh_aw.runs_on {
-        return Some(r.clone());
-    }
-    let platform = eff.runner.as_ref()?.platform.as_deref()?.trim().to_lowercase();
-    match platform.as_str() {
+    let os = eff.runner.as_ref()?.platform.os.as_deref()?.trim().to_lowercase();
+    match os.as_str() {
         "macos" => Some("macos-latest".into()),
         "windows" => Some("windows-latest".into()),
         _ => Some("ubuntu-latest".into()),
@@ -782,37 +977,21 @@ fn compile_mcp(servers: &BTreeMap<String, McpServerEntry>) -> (Mapping, Vec<Stri
     (out, hosts)
 }
 
-fn compile_network(
-    source: &str,
-    np: Option<&NetworkPolicy>,
-    extra_hosts: &[String],
-) -> (Value, Vec<Diagnostic>) {
-    let mut diags = Vec::new();
+fn compile_network(np: Option<&NetworkPolicy>, extra_hosts: &[String]) -> Value {
     let mut allowed = vec!["defaults".to_string()];
-    if let Some(policy) = np {
-        for h in &policy.allowed_hosts {
-            push_unique(&mut allowed, h);
-        }
-        if !policy.denied_hosts.is_empty() {
-            diags.push(Diagnostic {
-                level: "warning",
-                source: source.into(),
-                message: format!(
-                    "OFS networkPolicy.deniedHosts ({}) has no direct gh-aw deny list; gh-aw uses default-deny with an explicit allowlist",
-                    policy.denied_hosts.join(", ")
-                ),
-            });
-        }
-    }
-    for h in extra_hosts {
+    let (hosts, blocked) = np.map_or((&[][..], &[][..]), |p| (&p.allowed_hosts[..], &p.denied_hosts[..]));
+    for h in hosts.iter().chain(extra_hosts) {
         push_unique(&mut allowed, h);
     }
-    if allowed.len() == 1 {
-        return (v_str("defaults"), diags);
+    if allowed.len() == 1 && blocked.is_empty() {
+        return v_str("defaults");
     }
     let mut m = Mapping::new();
     m.insert(v_str("allowed"), v_strings(&allowed));
-    (Value::Mapping(m), diags)
+    if !blocked.is_empty() {
+        m.insert(v_str("blocked"), v_strings(blocked));
+    }
+    Value::Mapping(m)
 }
 
 fn render_automation_body(
@@ -821,6 +1000,7 @@ fn render_automation_body(
     eff: &EffectiveConfig,
     title: &str,
     is_pr: bool,
+    protected: &[String],
 ) -> String {
     let mut sb = String::new();
     let _ = writeln!(sb, "# {title}\n");
@@ -866,9 +1046,9 @@ fn render_automation_body(
         render_blueprint(&mut sb, bp, &bundle.stages);
     }
 
-    if !eff.x_gh_aw.protected_files.is_empty() {
+    if !protected.is_empty() {
         sb.push_str("## Protected paths\n\nNever modify any file matching these paths; escalate for human review instead:\n\n");
-        for p in &eff.x_gh_aw.protected_files {
+        for p in protected {
             let _ = writeln!(sb, "- `{p}`");
         }
         sb.push('\n');
@@ -972,22 +1152,19 @@ fn kv_u64(k: &str, v: u64) -> Value {
     Value::Mapping(m)
 }
 
-fn btree_to_value(map: &BTreeMap<String, Value>) -> Value {
-    let mut m = Mapping::new();
-    for (k, v) in map {
-        m.insert(v_str(k), v.clone());
-    }
-    Value::Mapping(m)
-}
-
 fn filter_str<'a>(m: &'a BTreeMap<String, Value>, k: &str) -> Option<&'a str> {
     m.get(k)?.as_str().filter(|s| !s.is_empty())
 }
 
 fn filter_str_vec(m: &BTreeMap<String, Value>, k: &str) -> Vec<String> {
-    match m.get(k) {
-        Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
-        Some(Value::Sequence(seq)) => seq
+    m.get(k).map(str_vec).unwrap_or_default()
+}
+
+/// Reads a string or a list of strings.
+fn str_vec(v: &Value) -> Vec<String> {
+    match v {
+        Value::String(s) if !s.is_empty() => vec![s.clone()],
+        Value::Sequence(seq) => seq
             .iter()
             .filter_map(|v| v.as_str().map(ToString::to_string))
             .collect(),
@@ -1003,12 +1180,4 @@ fn push_unique(vec: &mut Vec<String>, val: &str) {
 
 fn sanitize_event(s: &str) -> String {
     s.trim().to_lowercase().replace(['_', ' '], "-")
-}
-
-fn join_if(clauses: &[String]) -> Option<String> {
-    if clauses.is_empty() {
-        None
-    } else {
-        Some(format!("${{{{ {} }}}}", clauses.join(" && ")))
-    }
 }

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
-use serde_yaml::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_yaml::{Mapping, Value};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -43,6 +43,7 @@ pub struct Factory {
     pub cloud_providers: BTreeMap<String, Value>,
     #[serde(default)]
     pub integrations: Vec<Value>,
+    pub extends: Option<Value>,
     #[serde(default)]
     pub worker_defaults: Option<WorkerDefaults>,
     #[serde(default)]
@@ -52,13 +53,15 @@ pub struct Factory {
     #[serde(default)]
     pub blueprint: Option<Blueprint>,
     #[serde(default, rename = "x-gh-aw")]
-    pub x_gh_aw: Option<GhAwExtension>,
+    pub x_gh_aw: Option<Mapping>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct Repository {
     pub owner: Option<String>,
     pub name: Option<String>,
+    #[serde(rename = "codeForge")]
+    pub code_forge: Option<String>,
     pub url: Option<String>,
     pub repo: Option<String>,
 }
@@ -93,8 +96,13 @@ pub struct HarnessConfig {
     pub harness_type: Option<String>,
     pub model: Option<String>,
     pub reasoning_level: Option<String>,
-    #[serde(default)]
-    pub auth: BTreeMap<String, Value>,
+    /// `None` inherits; an empty mapping (`auth: null`) clears inherited auth.
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub auth: Option<Mapping>,
+}
+
+fn null_as_empty<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<Mapping>, D::Error> {
+    Ok(Some(Option::<Mapping>::deserialize(d)?.unwrap_or_default()))
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -103,13 +111,11 @@ pub struct WorkerDefaults {
     pub model: Option<String>,
     pub harness: Option<HarnessConfig>,
     pub runner: Option<String>,
-    #[serde(default)]
-    pub secrets: Vec<String>,
-    #[serde(default)]
-    pub mcp_servers: BTreeMap<String, McpServerEntry>,
+    pub secrets: Option<Vec<String>>,
+    pub mcp_servers: Option<BTreeMap<String, McpServerEntry>>,
     pub network_policy: Option<NetworkPolicy>,
     #[serde(default, rename = "x-gh-aw")]
-    pub x_gh_aw: Option<GhAwExtension>,
+    pub x_gh_aw: Option<Mapping>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -118,12 +124,10 @@ pub struct ScorerDefaults {
     pub model: Option<String>,
     pub harness: Option<HarnessConfig>,
     pub runner: Option<String>,
-    #[serde(default)]
-    pub secrets: Vec<String>,
-    #[serde(default)]
-    pub mcp_servers: BTreeMap<String, McpServerEntry>,
+    pub secrets: Option<Vec<String>>,
+    pub mcp_servers: Option<BTreeMap<String, McpServerEntry>>,
     #[serde(default, rename = "x-gh-aw")]
-    pub x_gh_aw: Option<GhAwExtension>,
+    pub x_gh_aw: Option<Mapping>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -177,13 +181,13 @@ pub struct Worker {
     pub model: Option<String>,
     pub harness: Option<HarnessConfig>,
     pub runner: Option<String>,
-    #[serde(default)]
-    pub secrets: Vec<String>,
-    #[serde(default)]
-    pub mcp_servers: BTreeMap<String, McpServerEntry>,
+    pub secrets: Option<Vec<String>>,
+    pub mcp_servers: Option<BTreeMap<String, McpServerEntry>>,
     pub network_policy: Option<NetworkPolicy>,
+    #[serde(default)]
+    pub required_repos: Vec<Repository>,
     #[serde(default, rename = "x-gh-aw")]
-    pub x_gh_aw: Option<GhAwExtension>,
+    pub x_gh_aw: Option<Mapping>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -200,14 +204,14 @@ pub struct Automation {
     pub model: Option<String>,
     pub harness: Option<HarnessConfig>,
     pub runner: Option<String>,
+    pub secrets: Option<Vec<String>>,
+    pub mcp_servers: Option<BTreeMap<String, McpServerEntry>>,
     #[serde(default)]
-    pub secrets: Vec<String>,
-    #[serde(default)]
-    pub mcp_servers: BTreeMap<String, McpServerEntry>,
+    pub required_repos: Vec<Repository>,
     #[serde(default)]
     pub triggers: Vec<Trigger>,
     #[serde(default, rename = "x-gh-aw")]
-    pub x_gh_aw: Option<GhAwExtension>,
+    pub x_gh_aw: Option<Mapping>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -231,11 +235,24 @@ pub struct Runner {
     #[serde(skip)]
     pub slug: String,
     pub description: Option<String>,
-    pub platform: Option<String>,
+    #[serde(default)]
+    pub platform: Platform,
     #[serde(default)]
     pub setup_commands: Vec<String>,
+    pub instance_shape: Option<Mapping>,
+    pub capabilities: Option<Mapping>,
     #[serde(default, rename = "x-gh-aw")]
-    pub x_gh_aw: Option<GhAwExtension>,
+    pub x_gh_aw: Option<Mapping>,
+}
+
+/// Selects the runner's OS, architecture, and OS-specific image or version.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Platform {
+    /// linux (default), macos, windows
+    pub os: Option<String>,
+    pub arch: Option<String>,
+    pub linux: Option<Mapping>,
+    pub mac: Option<Mapping>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -268,12 +285,10 @@ pub struct Scorer {
     pub passing_score: Option<f64>,
     pub model: Option<String>,
     pub runner: Option<String>,
-    #[serde(default)]
-    pub secrets: Vec<String>,
-    #[serde(default)]
-    pub mcp_servers: BTreeMap<String, McpServerEntry>,
+    pub secrets: Option<Vec<String>>,
+    pub mcp_servers: Option<BTreeMap<String, McpServerEntry>>,
     #[serde(default, rename = "x-gh-aw")]
-    pub x_gh_aw: Option<GhAwExtension>,
+    pub x_gh_aw: Option<Mapping>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -285,38 +300,6 @@ pub struct Skill {
     pub body: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-pub struct GhAwExtension {
-    #[serde(default)]
-    pub environment: BTreeMap<String, Value>,
-    #[serde(default)]
-    pub permissions: BTreeMap<String, String>,
-    #[serde(rename = "timeout-minutes")]
-    pub timeout_minutes: Option<u64>,
-    #[serde(rename = "max-ai-credits")]
-    pub max_ai_credits: Option<u64>,
-    #[serde(default)]
-    pub concurrency: BTreeMap<String, Value>,
-    #[serde(default)]
-    pub imports: Vec<Value>,
-    #[serde(default, rename = "safe-outputs")]
-    pub safe_outputs: BTreeMap<String, Value>,
-    #[serde(default)]
-    pub tools: BTreeMap<String, Value>,
-    #[serde(default)]
-    pub engine: BTreeMap<String, Value>,
-    #[serde(default)]
-    pub jobs: BTreeMap<String, Value>,
-    #[serde(rename = "runs-on")]
-    pub runs_on: Option<String>,
-    #[serde(rename = "fork-guard")]
-    pub fork_guard: Option<bool>,
-    #[serde(default, rename = "protected-files")]
-    pub protected_files: Vec<String>,
-    #[serde(rename = "if")]
-    pub if_expr: Option<String>,
-}
-
 #[derive(Debug, Clone)]
 pub struct EffectiveConfig {
     pub worker: Option<Worker>,
@@ -326,8 +309,9 @@ pub struct EffectiveConfig {
     pub secrets: Vec<String>,
     pub mcp_servers: BTreeMap<String, McpServerEntry>,
     pub network_policy: Option<NetworkPolicy>,
+    pub required_repos: Vec<Repository>,
     pub skills: Vec<Skill>,
-    pub x_gh_aw: GhAwExtension,
+    pub x_gh_aw: Mapping,
 }
 
 #[derive(Debug, Clone)]
@@ -372,6 +356,9 @@ pub fn load(root_dir: &Path) -> Result<FactoryBundle> {
         .with_context(|| format!("read {}", root.join("factory.yaml").display()))?;
     let factory: Factory =
         serde_yaml::from_str(&factory_raw).context("parse factory.yaml")?;
+    if factory.extends.is_some() {
+        bail!("factory.yaml: extends is not supported by this compiler; use the Go version (acke/ofs-to-ghaw)");
+    }
 
     let mut bundle = FactoryBundle {
         root_dir: root.clone(),
@@ -604,18 +591,15 @@ impl FactoryBundle {
     }
 
     pub fn resolve_automation(&self, a: &Automation) -> EffectiveConfig {
-        let mut secrets = BTreeSet::new();
-        let mut mcp_servers = BTreeMap::new();
+        // A declared secrets or mcpServers value replaces the inherited one; empty clears it.
+        let mut secrets = self.factory.secrets.clone();
+        let mut mcp_servers = self.factory.mcp_servers.clone();
         let mut network_policy = self.factory.network_policy.clone();
-        let mut x_gh_aw = merge_ghaw(&GhAwExtension::default(), self.factory.x_gh_aw.as_ref());
+        let mut x_gh_aw = self.factory.x_gh_aw.clone().unwrap_or_default();
         let mut model: Option<String> = None;
         let mut harness: Option<HarnessConfig> = None;
         let mut runner_name: Option<String> = None;
 
-        for s in &self.factory.secrets {
-            secrets.insert(s.clone());
-        }
-        mcp_servers.extend(self.factory.mcp_servers.clone());
 
         if let Some(wd) = self
             .factory
@@ -630,10 +614,12 @@ impl FactoryBundle {
             if let Some(r) = &wd.runner {
                 runner_name = Some(r.clone());
             }
-            for s in &wd.secrets {
-                secrets.insert(s.clone());
+            if let Some(v) = &wd.secrets {
+                secrets = v.clone();
             }
-            mcp_servers.extend(wd.mcp_servers.clone());
+            if let Some(v) = &wd.mcp_servers {
+                mcp_servers = v.clone();
+            }
             if let Some(np) = &wd.network_policy {
                 network_policy = Some(np.clone());
             }
@@ -653,10 +639,12 @@ impl FactoryBundle {
             if let Some(r) = &w.runner {
                 runner_name = Some(r.clone());
             }
-            for s in &w.secrets {
-                secrets.insert(s.clone());
+            if let Some(v) = &w.secrets {
+                secrets = v.clone();
             }
-            mcp_servers.extend(w.mcp_servers.clone());
+            if let Some(v) = &w.mcp_servers {
+                mcp_servers = v.clone();
+            }
             if let Some(np) = &w.network_policy {
                 network_policy = Some(np.clone());
             }
@@ -670,10 +658,12 @@ impl FactoryBundle {
         if let Some(r) = &a.runner {
             runner_name = Some(r.clone());
         }
-        for s in &a.secrets {
-            secrets.insert(s.clone());
+        if let Some(v) = &a.secrets {
+            secrets = v.clone();
         }
-        mcp_servers.extend(a.mcp_servers.clone());
+        if let Some(v) = &a.mcp_servers {
+            mcp_servers = v.clone();
+        }
         x_gh_aw = merge_ghaw(&x_gh_aw, a.x_gh_aw.as_ref());
 
         let runner = runner_name
@@ -681,6 +671,14 @@ impl FactoryBundle {
             .and_then(|n| self.runners.get(n).cloned());
         if let Some(r) = &runner {
             x_gh_aw = merge_ghaw(&x_gh_aw, r.x_gh_aw.as_ref());
+        }
+
+        let mut required_repos: Vec<Repository> = Vec::new();
+        let worker_repos = worker.iter().flat_map(|w| &w.required_repos);
+        for repo in worker_repos.chain(&a.required_repos) {
+            if !required_repos.contains(repo) {
+                required_repos.push(repo.clone());
+            }
         }
 
         let mut skill_map = self.skills.clone();
@@ -695,26 +693,24 @@ impl FactoryBundle {
             runner,
             model,
             harness,
-            secrets: secrets.into_iter().collect(),
+            secrets,
             mcp_servers,
             network_policy,
+            required_repos,
             skills: skill_map.into_values().collect(),
             x_gh_aw,
         }
     }
 
     pub fn resolve_scorer(&self, sc: &Scorer) -> EffectiveConfig {
-        let mut secrets = BTreeSet::new();
+        let mut secrets = self.factory.secrets.clone();
         let mut mcp_servers = self.factory.mcp_servers.clone();
         let network_policy = self.factory.network_policy.clone();
-        let mut x_gh_aw = merge_ghaw(&GhAwExtension::default(), self.factory.x_gh_aw.as_ref());
+        let mut x_gh_aw = self.factory.x_gh_aw.clone().unwrap_or_default();
         let mut model: Option<String> = None;
         let mut harness: Option<HarnessConfig> = None;
         let mut runner_name: Option<String> = None;
 
-        for s in &self.factory.secrets {
-            secrets.insert(s.clone());
-        }
 
         if let Some(sd) = &self.factory.scorer_defaults {
             if let Some(m) = &sd.model {
@@ -724,10 +720,12 @@ impl FactoryBundle {
             if let Some(r) = &sd.runner {
                 runner_name = Some(r.clone());
             }
-            for s in &sd.secrets {
-                secrets.insert(s.clone());
+            if let Some(v) = &sd.secrets {
+                secrets = v.clone();
             }
-            mcp_servers.extend(sd.mcp_servers.clone());
+            if let Some(v) = &sd.mcp_servers {
+                mcp_servers = v.clone();
+            }
             x_gh_aw = merge_ghaw(&x_gh_aw, sd.x_gh_aw.as_ref());
         }
 
@@ -737,10 +735,12 @@ impl FactoryBundle {
         if let Some(r) = &sc.runner {
             runner_name = Some(r.clone());
         }
-        for s in &sc.secrets {
-            secrets.insert(s.clone());
+        if let Some(v) = &sc.secrets {
+            secrets = v.clone();
         }
-        mcp_servers.extend(sc.mcp_servers.clone());
+        if let Some(v) = &sc.mcp_servers {
+            mcp_servers = v.clone();
+        }
         x_gh_aw = merge_ghaw(&x_gh_aw, sc.x_gh_aw.as_ref());
 
         let runner = runner_name
@@ -752,9 +752,10 @@ impl FactoryBundle {
             runner,
             model,
             harness,
-            secrets: secrets.into_iter().collect(),
+            secrets,
             mcp_servers,
             network_policy,
+            required_repos: Vec::new(),
             skills: Vec::new(),
             x_gh_aw,
         }
@@ -906,6 +907,10 @@ fn merge_harness(base: Option<HarnessConfig>, over: Option<&HarnessConfig>) -> O
     };
     let mut out = base.unwrap_or_default();
     if let Some(t) = &o.harness_type {
+        if out.harness_type.as_ref().is_some_and(|b| !b.eq_ignore_ascii_case(t)) {
+            out.model = None;
+            out.auth = None;
+        }
         out.harness_type = Some(t.clone());
     }
     if let Some(m) = &o.model {
@@ -914,58 +919,31 @@ fn merge_harness(base: Option<HarnessConfig>, over: Option<&HarnessConfig>) -> O
     if let Some(rl) = &o.reasoning_level {
         out.reasoning_level = Some(rl.clone());
     }
-    if !o.auth.is_empty() {
+    if o.auth.is_some() {
         out.auth = o.auth.clone();
     }
     Some(out)
 }
 
-fn merge_ghaw(base: &GhAwExtension, over: Option<&GhAwExtension>) -> GhAwExtension {
+/// Overlays one gh-aw frontmatter mapping on another. Step lists, imports and
+/// protected-files append. Maps merge one level deep, except engine, environment and
+/// concurrency, which replace like every other value.
+pub fn merge_ghaw(base: &Mapping, over: Option<&Mapping>) -> Mapping {
     let mut out = base.clone();
-    let Some(o) = over else {
-        return out;
-    };
-    if !o.environment.is_empty() {
-        out.environment = o.environment.clone();
-    }
-    for (k, v) in &o.permissions {
-        out.permissions.insert(k.clone(), v.clone());
-    }
-    if o.timeout_minutes.is_some() {
-        out.timeout_minutes = o.timeout_minutes;
-    }
-    if o.max_ai_credits.is_some() {
-        out.max_ai_credits = o.max_ai_credits;
-    }
-    if !o.concurrency.is_empty() {
-        out.concurrency = o.concurrency.clone();
-    }
-    out.imports.extend(o.imports.clone());
-    for (k, v) in &o.safe_outputs {
-        out.safe_outputs.insert(k.clone(), v.clone());
-    }
-    for (k, v) in &o.tools {
-        out.tools.insert(k.clone(), v.clone());
-    }
-    if !o.engine.is_empty() {
-        out.engine = o.engine.clone();
-    }
-    for (k, v) in &o.jobs {
-        out.jobs.insert(k.clone(), v.clone());
-    }
-    if o.runs_on.is_some() {
-        out.runs_on = o.runs_on.clone();
-    }
-    if o.fork_guard.is_some() {
-        out.fork_guard = o.fork_guard;
-    }
-    for p in &o.protected_files {
-        if !out.protected_files.contains(p) {
-            out.protected_files.push(p.clone());
+    for (k, v) in over.into_iter().flatten() {
+        let key = k.as_str().unwrap_or_default();
+        let replaces = matches!(key, "engine" | "environment" | "concurrency");
+        let appends = matches!(
+            key,
+            "imports" | "pre-steps" | "steps" | "pre-agent-steps" | "post-steps" | "protected-files"
+        );
+        match (out.get_mut(k), v) {
+            (Some(Value::Mapping(b)), Value::Mapping(o)) if !replaces => b.extend(o.clone()),
+            (Some(Value::Sequence(b)), Value::Sequence(o)) if appends => b.extend(o.clone()),
+            _ => {
+                out.insert(k.clone(), v.clone());
+            }
         }
-    }
-    if o.if_expr.is_some() {
-        out.if_expr = o.if_expr.clone();
     }
     out
 }

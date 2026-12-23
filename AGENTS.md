@@ -15,6 +15,23 @@ Rust compiler from [Open Factory Spec (v0.2.0)](https://github.com/warpdotdev/op
   - `--gh-aw-compile` — chain `gh aw compile` on generated workflows
   - `--strict` — fail on validation warnings
 
+### OFS v0.2.0 Support
+- `factory.yaml` `extends` is an error: this version does not resolve it. Otherwise output matches the Go version.
+- `factory.yaml`: `schemaVersion`, `name`, `description`, `repositories`, `secrets`, `mcpServers`, `hooks`, `networkPolicy`, `cloudProviders`, `workerDefaults` / `agentDefaults`, `scorerDefaults`, `blueprint`, `x-gh-aw`.
+- `workers/<name>/worker.md` + `workers/<name>/skills/<skill>/SKILL.md` (OFS §4 inheritance and skill shadowing over `skills/<skill>/SKILL.md`).
+- `secrets` and `mcpServers`: the lowest level that declares one replaces the inherited value; `[]` or `{}` clears it, `null` inherits.
+- `automations/<name>/automation.md` (`enabled`, `worker`, `stage`, `model`, `harness`, `runner`, `secrets`, `mcpServers`, `triggers`, `x-gh-aw`).
+- `stages/<name>.md` + `factory.yaml` `blueprint` (stages, natural-language transitions, human gates).
+- `runners/<name>.yaml` (`platform.os` → `runs-on`, `setupCommands` → `steps`; other runner fields warn).
+- Trigger `filter`: `repos` (all GitHub events), `label` / `labels` / `labels.in` (PR, issue, comment), `paths` (PR, push), `branches` (push, workflow run), `workflows` (workflow run), `webhook`. Any other filter warns. Filters apply per trigger: one trigger's filter never blocks another.
+- `networkPolicy.allowedHosts` → `network.allowed`, `deniedHosts` → `network.blocked`.
+- `webhooks/<name>.yaml` (validated; external triggers compile to `repository_dispatch` + `workflow_dispatch`).
+- `scorers/<slug>/scorer.md` (compiled when `--scorers` is set).
+- `x-gh-aw:` extension key (valid per OFS `^x-` patternProperties): takes any `gh-aw` frontmatter key and passes it through unchecked; `gh aw compile` validates it. `fork-guard` (bool) and `protected-files` (list) configure this compiler and are not emitted.
+  - Read from `factory.yaml`, `workerDefaults` / `scorerDefaults`, worker, automation or scorer, and an automation's runner. Later layers win, and the result is merged over the compiled frontmatter. Scorers inherit the factory-level block. It is not read inside `harness` or `triggers`.
+  - Maps merge one level deep. `imports`, `pre-steps`, `steps`, `pre-agent-steps`, `post-steps` and `protected-files` append. `engine`, `environment`, `concurrency` and all other values replace, so `network.allowed` replaces the compiled host list and `if` replaces the compiled filters and fork guard. An `engine` without `id` merges over the compiled engine.
+- `harness.auth`: `source: secret` sets the engine's API key variables in `engine.env` to `${{ secrets.<secretName> }}`; `source: environment` uses gh-aw's default secrets; `null` clears inherited auth. Auth without `source` passes through to `engine.auth` (gh-aw's OIDC form). Auth that cannot be applied warns.
+
 ### Layout
 - `src/ofs.rs` — OFS v0.2.0 model, directory loader, §4 inheritance resolver, invariant validator.
 - `src/compiler.rs` — triggers, engines, safe-outputs, MCP/network, blueprint, and scorer compiler.
