@@ -124,6 +124,7 @@ fn end_to_end_gh_aw_compile() {
 }
 
 const FACTORY: &str = "schemaVersion: \"0.2.0\"\nname: f\nrepositories: [{owner: a, name: b}]\n";
+const ENABLED: &str = "x-gh-aw: {enabled: true}\n";
 const FOREMAN: &str = "---\nworkerRole: foreman\n---\n";
 
 /// Writes a factory to a temporary directory and compiles it.
@@ -152,8 +153,9 @@ fn frontmatter(res: &compiler::CompileResult, name: &str) -> serde_yaml::Value {
 /// Compiles one automation with the given frontmatter.
 fn compile_automation(fm: &str) -> (serde_yaml::Value, Vec<String>) {
     let automation = format!("---\n{fm}\n---\ndo\n");
+    let factory = format!("{FACTORY}{ENABLED}");
     let (_, res) = compile_files(&[
-        ("factory.yaml", FACTORY),
+        ("factory.yaml", &factory),
         ("workers/f/worker.md", FOREMAN),
         ("automations/a/automation.md", &automation),
     ])
@@ -244,7 +246,7 @@ fn harness_auth_sets_credential_variables() {
     let (_, diags) = compile_automation(&format!("{trigger}{{type: pi, model: other/x, {secret}}}"));
     assert!(diags.iter().any(|d| d.contains("not applied")), "{diags:?}");
 
-    let factory = format!("{FACTORY}workerDefaults: {{harness: {{type: claude-code, {secret}}}}}\n");
+    let factory = format!("{FACTORY}{ENABLED}workerDefaults: {{harness: {{type: claude-code, {secret}}}}}\n");
     for (worker, inherits) in [("harness: {model: m}", true), ("harness: {model: m, auth: null}", false)] {
         let worker = format!("---\nworkerRole: foreman\n{worker}\n---\n");
         let (_, res) = compile_files(&[
@@ -260,7 +262,7 @@ fn harness_auth_sets_credential_variables() {
 #[test]
 fn extension_keys_pass_through() {
     let factory = format!(
-        "{FACTORY}networkPolicy: {{deniedHosts: [bad.example.com]}}\nx-gh-aw: {{some-future-key: kept, steps: [{{run: extra}}], on: {{reaction: eyes}}, permissions: {{actions: read}}, fork-guard: false, protected-files: [go.mod]}}\n"
+        "{FACTORY}networkPolicy: {{deniedHosts: [bad.example.com]}}\nx-gh-aw: {{enabled: true, some-future-key: kept, steps: [{{run: extra}}], on: {{reaction: eyes}}, permissions: {{actions: read}}, fork-guard: false, protected-files: [go.mod]}}\n"
     );
     let (_, res) = compile_files(&[
         ("factory.yaml", &factory),
@@ -295,10 +297,11 @@ fn extension_keys_pass_through() {
 fn unsupported_or_invalid_settings_fail() {
     for (extra, want) in [
         ("extends: ../base\n", "extends"),
-        ("x-gh-aw: {fork-guard: \"false\"}\n", "fork-guard"),
-        ("x-gh-aw: {protected-files: go.mod}\n", "protected-files"),
-        ("workerDefaults: {runner: mac}\n", "macos"),
-        ("workerDefaults: {runner: win}\n", "windows"),
+        ("x-gh-aw: {enabled: \"true\"}\n", "enabled"),
+        ("x-gh-aw: {enabled: true, fork-guard: \"false\"}\n", "fork-guard"),
+        ("x-gh-aw: {enabled: true, protected-files: go.mod}\n", "protected-files"),
+        ("x-gh-aw: {enabled: true}\nworkerDefaults: {runner: mac}\n", "macos"),
+        ("x-gh-aw: {enabled: true}\nworkerDefaults: {runner: win}\n", "windows"),
     ] {
         let factory = format!("{FACTORY}{extra}");
         let err = compile_files(&[
@@ -321,7 +324,7 @@ fn model_and_harness_replace_each_other() {
         (codex, "harness: {model: gpt-w}", "codex", "gpt-w"),
         (codex, "description: d", "codex", "gpt-base"),
     ] {
-        let factory = format!("{FACTORY}workerDefaults: {{{defaults}}}\n");
+        let factory = format!("{FACTORY}{ENABLED}workerDefaults: {{{defaults}}}\n");
         let worker = format!("---\nworkerRole: foreman\n{worker}\n---\n");
         let (_, res) = compile_files(&[
             ("factory.yaml", &factory),
@@ -340,7 +343,7 @@ fn model_and_harness_replace_each_other() {
 #[test]
 fn scorer_applies_execution_settings() {
     let factory = format!(
-        "{FACTORY}mcpServers: {{factory: {{url: https://f.example.com}}}}\nnetworkPolicy: {{allowedHosts: [ok.example.com], deniedHosts: [bad.example.com]}}\n"
+        "{FACTORY}{ENABLED}mcpServers: {{factory: {{url: https://f.example.com}}}}\nnetworkPolicy: {{allowedHosts: [ok.example.com], deniedHosts: [bad.example.com]}}\n"
     );
     let (_, res) = compile_files(&[
         ("factory.yaml", &factory),
@@ -356,4 +359,34 @@ fn scorer_applies_execution_settings() {
     assert_eq!(fm["network"]["blocked"][0], "bad.example.com");
     assert_eq!(fm["steps"][0]["run"], "setup");
     assert_eq!(fm["runs-on"], "ubuntu-24.04-arm");
+}
+
+#[test]
+fn only_enabled_automations_are_generated() {
+    let on = "x-gh-aw: {enabled: true}";
+    let off = "x-gh-aw: {enabled: false}";
+    for (factory, automation, want) in [
+        ("", on, None),
+        (on, "", None),
+        (on, off, Some("x-gh-aw.enabled is false")),
+        ("x-gh-aw: {max-turns: 3}", "", Some("Set x-gh-aw.enabled: true")),
+        ("", "x-target: warp", Some("x-target: warp")),
+        (on, "x-target: warp\nx-gh-aw: {enabled: false}", Some("x-target: warp")),
+        (on, "enabled: false", Some("enabled is false")),
+    ] {
+        let factory = format!("{FACTORY}{factory}\n");
+        let automation = format!("---\ntriggers: [{{provider: github, event: push}}]\n{automation}\n---\n");
+        let (_, res) = compile_files(&[
+            ("factory.yaml", &factory),
+            ("workers/f/worker.md", FOREMAN),
+            ("automations/a/automation.md", &automation),
+            ("scorers/s/scorer.md", "---\nname: s\nx-target: warp\nx-gh-aw: {enabled: false}\n---\n"),
+        ])
+        .expect("compile");
+        assert_eq!(res.files.len(), usize::from(want.is_none()), "{automation}");
+        assert_eq!(res.skipped.last().expect("scorer").source, "scorer s");
+        if let Some(want) = want {
+            assert!(res.skipped[0].reason.contains(want), "{:?}", res.skipped);
+        }
+    }
 }

@@ -133,6 +133,17 @@ fn main() -> ExitCode {
             for f in &res.files {
                 println!("wrote {}", out.join(&f.rel_path).display());
             }
+            if !res.skipped.is_empty() {
+                println!("skipped {}:", res.skipped.len());
+            }
+            for s in &res.skipped {
+                println!("  {}: {}", s.source, s.reason);
+                // A workflow generated earlier keeps running on GitHub until it is deleted.
+                let old = out.join(&s.rel_path);
+                if old.exists() {
+                    println!("    {} still exists; delete it and its .lock.yml to stop it running", old.display());
+                }
+            }
 
             if gh_aw_compile {
                 let ids: Vec<String> = res

@@ -210,6 +210,9 @@ pub struct Automation {
     pub required_repos: Vec<Repository>,
     #[serde(default)]
     pub triggers: Vec<Trigger>,
+    /// Names what runs this instead of gh-aw.
+    #[serde(rename = "x-target")]
+    pub x_target: Option<String>,
     #[serde(default, rename = "x-gh-aw")]
     pub x_gh_aw: Option<Mapping>,
 }
@@ -287,6 +290,9 @@ pub struct Scorer {
     pub runner: Option<String>,
     pub secrets: Option<Vec<String>>,
     pub mcp_servers: Option<BTreeMap<String, McpServerEntry>>,
+    /// Names what runs this instead of gh-aw.
+    #[serde(rename = "x-target")]
+    pub x_target: Option<String>,
     #[serde(default, rename = "x-gh-aw")]
     pub x_gh_aw: Option<Mapping>,
 }
