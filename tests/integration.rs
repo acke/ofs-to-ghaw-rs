@@ -265,7 +265,7 @@ fn extension_keys_pass_through() {
     let (_, res) = compile_files(&[
         ("factory.yaml", &factory),
         ("workers/f/worker.md", "---\nworkerRole: foreman\nrunner: l\nrequiredRepos: [{owner: o, name: r}]\n---\n"),
-        ("runners/l.yaml", "platform: {os: macos, arch: aarch64, mac: {version: \"15\"}}\ninstanceShape: {vcpus: 4, memoryGb: 8}\nsetupCommands: [setup]\n"),
+        ("runners/l.yaml", "platform: {os: linux, arch: aarch64, linux: {dockerImage: x}}\ninstanceShape: {vcpus: 4, memoryGb: 8}\nsetupCommands: [setup]\n"),
         ("automations/a/automation.md", "---\ntriggers: [{provider: github, event: push}]\nx-gh-aw: {name: Custom}\n---\n"),
         ("scorers/s/scorer.md", "---\nname: s\n---\n"),
     ])
@@ -279,7 +279,6 @@ fn extension_keys_pass_through() {
     assert_eq!(fm["permissions"]["actions"], "read");
     assert_eq!(fm["permissions"]["contents"], "read");
     assert_eq!(fm["network"]["blocked"][0], "bad.example.com");
-    assert_eq!(fm["runs-on"], "macos-latest");
     assert!(fm.get("fork-guard").is_none() && fm.get("protected-files").is_none());
 
     let scorer = frontmatter(&res, "scorer-s.md");
@@ -298,13 +297,63 @@ fn unsupported_or_invalid_settings_fail() {
         ("extends: ../base\n", "extends"),
         ("x-gh-aw: {fork-guard: \"false\"}\n", "fork-guard"),
         ("x-gh-aw: {protected-files: go.mod}\n", "protected-files"),
+        ("workerDefaults: {runner: mac}\n", "macos"),
+        ("workerDefaults: {runner: win}\n", "windows"),
     ] {
         let factory = format!("{FACTORY}{extra}");
         let err = compile_files(&[
             ("factory.yaml", &factory),
+            ("runners/mac.yaml", "platform: {os: macos}\n"),
+            ("runners/win.yaml", "platform: {os: windows}\n"),
             ("automations/a/automation.md", "---\ntriggers: []\n---\n"),
         ])
         .expect_err(want);
         assert!(format!("{err:#}").contains(want), "{err:#}");
     }
+}
+
+#[test]
+fn model_and_harness_replace_each_other() {
+    let codex = "harness: {type: codex, model: gpt-base}";
+    for (defaults, worker, engine, model) in [
+        (codex, "model: claude-w", "claude", "claude-w"),
+        ("model: claude-d", codex, "codex", "gpt-base"),
+        (codex, "harness: {model: gpt-w}", "codex", "gpt-w"),
+        (codex, "description: d", "codex", "gpt-base"),
+    ] {
+        let factory = format!("{FACTORY}workerDefaults: {{{defaults}}}\n");
+        let worker = format!("---\nworkerRole: foreman\n{worker}\n---\n");
+        let (_, res) = compile_files(&[
+            ("factory.yaml", &factory),
+            ("workers/f/worker.md", &worker),
+            ("automations/a/automation.md", "---\ntriggers: [{provider: github, event: push}]\n---\n"),
+        ])
+        .expect("compile");
+        let fm = frontmatter(&res, "a.md");
+        assert_eq!(fm["engine"]["id"], engine, "{defaults} / {worker}");
+        assert_eq!(fm["engine"]["model"], model, "{defaults} / {worker}");
+    }
+    let (_, diags) = compile_automation("triggers: [{provider: github, event: push}]\nmodel: mystery-1");
+    assert!(diags.iter().any(|d| d.contains("mystery-1")), "{diags:?}");
+}
+
+#[test]
+fn scorer_applies_execution_settings() {
+    let factory = format!(
+        "{FACTORY}mcpServers: {{factory: {{url: https://f.example.com}}}}\nnetworkPolicy: {{allowedHosts: [ok.example.com], deniedHosts: [bad.example.com]}}\n"
+    );
+    let (_, res) = compile_files(&[
+        ("factory.yaml", &factory),
+        ("runners/l.yaml", "setupCommands: [setup]\nx-gh-aw: {runs-on: ubuntu-24.04-arm}\n"),
+        ("scorers/s/scorer.md", "---\nname: s\nrunner: l\nmcpServers: {own: {url: https://own.example.com}}\n---\n"),
+    ])
+    .expect("compile");
+    let fm = frontmatter(&res, "scorer-s.md");
+    assert_eq!(fm["mcp-servers"]["own"]["url"], "https://own.example.com");
+    assert!(fm["mcp-servers"].get("factory").is_none());
+    assert_eq!(fm["network"]["allowed"][1], "ok.example.com");
+    assert_eq!(fm["network"]["allowed"][2], "own.example.com");
+    assert_eq!(fm["network"]["blocked"][0], "bad.example.com");
+    assert_eq!(fm["steps"][0]["run"], "setup");
+    assert_eq!(fm["runs-on"], "ubuntu-24.04-arm");
 }

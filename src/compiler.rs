@@ -465,7 +465,14 @@ fn compile_engine(source: &str, eff: &EffectiveConfig, default_engine: &str) -> 
             });
             fallback
         }
-        "" => infer_engine(&model, fallback),
+        "" => infer_engine(&model).unwrap_or_else(|| {
+            if !model.is_empty() {
+                diagnostics.push(warning(source, format!(
+                    "cannot tell which engine runs model {model:?}; using {fallback:?}. Set harness.type to choose one"
+                )));
+            }
+            fallback
+        }),
         other => {
             diagnostics.push(Diagnostic {
                 level: "warning",
@@ -555,18 +562,19 @@ fn credential_vars(engine_id: &str, model: &str) -> &'static [&'static str] {
     }
 }
 
-fn infer_engine<'a>(model: &str, fallback: &'a str) -> &'a str {
+/// Returns the engine for a model name, or `None` if it is not recognised.
+fn infer_engine(model: &str) -> Option<&'static str> {
     let m = model.to_lowercase();
     if m.contains("claude") {
-        "claude"
+        Some("claude")
     } else if m.contains("gpt-") || m.starts_with("o1") || m.starts_with("o3") || m.contains("codex") {
-        "codex"
+        Some("codex")
     } else if m.contains("gemini") {
-        "gemini"
+        Some("gemini")
     } else if m.starts_with("fireworks/") {
-        "pi"
+        Some("pi")
     } else {
-        fallback
+        None
     }
 }
 
@@ -778,30 +786,6 @@ fn compile_automation(
     c.insert(v_str("job-discriminator"), v_str("${{ github.run_id }}"));
     fm.insert(v_str("concurrency"), Value::Mapping(c));
 
-    if let Some(runs_on) = resolve_runs_on(&eff)
-        && runs_on != "ubuntu-latest"
-    {
-        fm.insert(v_str("runs-on"), v_str(&runs_on));
-    }
-    if let Some(runner) = &eff.runner
-        && !runner.setup_commands.is_empty()
-    {
-        let steps: Vec<Value> = runner
-            .setup_commands
-            .iter()
-            .enumerate()
-            .map(|(i, cmd)| {
-                let mut m = Mapping::new();
-                m.insert(v_str("name"), v_str(&format!("Runner setup ({})", i + 1)));
-                m.insert(v_str("run"), v_str(cmd));
-                Value::Mapping(m)
-            })
-            .collect();
-        fm.insert(v_str("steps"), Value::Sequence(steps));
-    }
-
-    fm.insert(v_str("engine"), Value::Mapping(eng.engine));
-
     let mut tools = Mapping::new();
     let mut gh_tool = Mapping::new();
     let toolsets: &[&str] = if trig.is_pr {
@@ -817,15 +801,8 @@ fn compile_automation(
     }
     fm.insert(v_str("tools"), Value::Mapping(tools));
 
-    let (mcp_map, mcp_hosts) = compile_mcp(&eff.mcp_servers);
-    if !mcp_map.is_empty() {
-        fm.insert(v_str("mcp-servers"), Value::Mapping(mcp_map));
-    }
-
-    let mut extra_hosts = eng.extra_hosts;
-    extra_hosts.extend(mcp_hosts);
-    fm.insert(v_str("network"), compile_network(eff.network_policy.as_ref(), &extra_hosts));
-
+    apply_execution(&mut fm, &eff, eng.engine, eng.extra_hosts)
+        .with_context(|| format!("automation {}", a.slug))?;
     fm.insert(v_str("safe-outputs"), Value::Mapping(safe_out));
 
     let fm = apply_extension(&fm, &eff.x_gh_aw);
@@ -881,14 +858,14 @@ fn compile_scorer(
     perms.insert(v_str("pull-requests"), v_str("read"));
     fm.insert(v_str("permissions"), Value::Mapping(perms));
     fm.insert(v_str("timeout-minutes"), Value::Number(15.into()));
-    fm.insert(v_str("engine"), Value::Mapping(eng.engine));
 
     let mut tools = Mapping::new();
     let mut gh_tool = Mapping::new();
     gh_tool.insert(v_str("toolsets"), v_str_seq(&["context", "repos", "pull_requests", "actions"]));
     tools.insert(v_str("github"), Value::Mapping(gh_tool));
     fm.insert(v_str("tools"), Value::Mapping(tools));
-    fm.insert(v_str("network"), v_str("defaults"));
+    apply_execution(&mut fm, &eff, eng.engine, eng.extra_hosts)
+        .with_context(|| format!("scorer {}", sc.slug))?;
 
     let mut so = Mapping::new();
     so.insert(v_str("create-issue"), Value::Bool(false));
@@ -928,13 +905,47 @@ fn compile_scorer(
     ))
 }
 
-fn resolve_runs_on(eff: &EffectiveConfig) -> Option<String> {
-    let os = eff.runner.as_ref()?.platform.os.as_deref()?.trim().to_lowercase();
-    match os.as_str() {
-        "macos" => Some("macos-latest".into()),
-        "windows" => Some("windows-latest".into()),
-        _ => Some("ubuntu-latest".into()),
+/// Writes the settings automations and scorers share: engine, runner, MCP servers, and
+/// network.
+fn apply_execution(
+    fm: &mut Mapping,
+    eff: &EffectiveConfig,
+    engine: Mapping,
+    mut hosts: Vec<String>,
+) -> Result<()> {
+    fm.insert(v_str("engine"), Value::Mapping(engine));
+
+    if let Some(r) = &eff.runner {
+        let os = r.platform.os.as_deref().unwrap_or("").trim();
+        if !eff.x_gh_aw.contains_key("runs-on") && !os.is_empty() && !os.eq_ignore_ascii_case("linux") {
+            bail!(
+                "runner {}: gh-aw only runs on Linux, got platform.os {os:?}; use a Linux runner or set x-gh-aw.runs-on",
+                r.slug
+            );
+        }
+        let steps: Vec<Value> = r
+            .setup_commands
+            .iter()
+            .enumerate()
+            .map(|(i, cmd)| {
+                let mut m = Mapping::new();
+                m.insert(v_str("name"), v_str(&format!("Runner setup ({})", i + 1)));
+                m.insert(v_str("run"), v_str(cmd));
+                Value::Mapping(m)
+            })
+            .collect();
+        if !steps.is_empty() {
+            fm.insert(v_str("steps"), Value::Sequence(steps));
+        }
     }
+
+    let (servers, mcp_hosts) = compile_mcp(&eff.mcp_servers);
+    if !servers.is_empty() {
+        fm.insert(v_str("mcp-servers"), Value::Mapping(servers));
+    }
+    hosts.extend(mcp_hosts);
+    fm.insert(v_str("network"), compile_network(eff.network_policy.as_ref(), &hosts));
+    Ok(())
 }
 
 fn compile_mcp(servers: &BTreeMap<String, McpServerEntry>) -> (Mapping, Vec<String>) {
