@@ -68,59 +68,10 @@ fn load_validate_and_compile_acme_factory() {
 
 #[test]
 fn end_to_end_gh_aw_compile() {
-    let has_gh_aw = Command::new("gh")
-        .args(["aw", "version"])
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if !has_gh_aw {
-        return;
-    }
-
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/acme-factory");
     let bundle = ofs::load(&dir).expect("load");
-    let res = compiler::compile(
-        &bundle,
-        &compiler::Options {
-            default_engine: "claude".into(),
-            fork_guard: true,
-            include_scorers: true,
-            prefix: String::new(),
-        },
-    )
-    .expect("compile");
-
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let init = Command::new("git")
-        .args(["init", "-q", "-b", "main"])
-        .current_dir(tmp.path())
-        .output()
-        .expect("git init");
-    assert!(init.status.success());
-
-    let wf_dir = tmp.path().join(".github/workflows");
-    compiler::write_files(&wf_dir, &res.files).expect("write_files");
-
-    let ids: Vec<String> = res
-        .files
-        .iter()
-        .map(|f| f.rel_path.trim_end_matches(".md").to_string())
-        .collect();
-    let out = Command::new("gh")
-        .args(["aw", "compile"])
-        .args(&ids)
-        .current_dir(tmp.path())
-        .output()
-        .expect("gh aw compile");
-    assert!(
-        out.status.success(),
-        "gh aw compile failed:\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    for id in &ids {
-        assert!(wf_dir.join(format!("{id}.lock.yml")).exists());
-    }
+    let opts = compiler::Options { include_scorers: true, ..Default::default() };
+    gh_aw_compile(&compiler::compile(&bundle, &opts).expect("compile"));
 }
 
 const FACTORY: &str = "schemaVersion: \"0.2.0\"\nname: f\nrepositories: [{owner: a, name: b}]\n";
@@ -429,13 +380,18 @@ fn dispatch_targets(res: &compiler::CompileResult, name: &str) -> Vec<String> {
 fn gh_aw_compile(res: &compiler::CompileResult) {
     let run = |dir: &Path, program: &str, args: &[&str]| Command::new(program).args(args).current_dir(dir).output();
     let tmp = tempfile::tempdir().expect("tempdir");
-    if !run(tmp.path(), "gh", &["aw", "version"]).is_ok_and(|o| o.status.success()) {
+    // Check once: gh may install the extension on first use, which parallel tests would race.
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !INSTALLED.get_or_init(|| run(tmp.path(), "gh", &["aw", "version"]).is_ok_and(|o| o.status.success())) {
         return;
     }
     run(tmp.path(), "git", &["init", "-q"]).expect("git init");
     compiler::write_files(&tmp.path().join(".github/workflows"), &res.files).expect("write");
     let out = run(tmp.path(), "gh", &["aw", "compile"]).expect("gh aw compile");
     assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    for id in res.files.iter().filter_map(|f| f.rel_path.strip_suffix(".md")) {
+        assert!(tmp.path().join(format!(".github/workflows/{id}.lock.yml")).exists(), "{id} has no lock file");
+    }
 }
 
 #[test]
