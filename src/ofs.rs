@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_yaml::{Mapping, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct FactoryBundle {
@@ -16,9 +16,13 @@ pub struct FactoryBundle {
     pub scorers: BTreeMap<String, Scorer>,
     pub stages: BTreeMap<String, StageFile>,
     pub skills: BTreeMap<String, Skill>,
+    /// benchmarks/ exists; its content is not loaded.
+    pub has_benchmarks: bool,
+    /// Problems found while reading files, reported by `validate`.
+    pub load_issues: Vec<Issue>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Factory {
     #[serde(default)]
@@ -36,7 +40,7 @@ pub struct Factory {
     #[serde(default)]
     pub mcp_servers: BTreeMap<String, McpServerEntry>,
     #[serde(default)]
-    pub hooks: Vec<Value>,
+    pub hooks: Vec<HookSource>,
     #[serde(default)]
     pub network_policy: Option<NetworkPolicy>,
     #[serde(default)]
@@ -56,7 +60,7 @@ pub struct Factory {
     pub x_gh_aw: Option<Mapping>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct Repository {
     pub owner: Option<String>,
     pub name: Option<String>,
@@ -64,9 +68,22 @@ pub struct Repository {
     pub code_forge: Option<String>,
     pub url: Option<String>,
     pub repo: Option<String>,
+    pub deferred: Option<bool>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+/// Declares an external hook configuration source (OFS §4).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HookSource {
+    pub format: Option<String>,
+    pub repository: Option<Repository>,
+    pub path: Option<String>,
+    pub strict: Option<bool>,
+    pub on_ask: Option<String>,
+    pub allow_deferred: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkPolicy {
     #[serde(default)]
@@ -75,7 +92,7 @@ pub struct NetworkPolicy {
     pub denied_hosts: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct McpServerEntry {
     pub command: Option<String>,
     #[serde(default)]
@@ -89,7 +106,7 @@ pub struct McpServerEntry {
     pub allowed: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessConfig {
     #[serde(rename = "type")]
@@ -105,7 +122,7 @@ fn null_as_empty<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<
     Ok(Some(Option::<Mapping>::deserialize(d)?.unwrap_or_default()))
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerDefaults {
     pub model: Option<String>,
@@ -114,11 +131,12 @@ pub struct WorkerDefaults {
     pub secrets: Option<Vec<String>>,
     pub mcp_servers: Option<BTreeMap<String, McpServerEntry>>,
     pub network_policy: Option<NetworkPolicy>,
+    pub hooks: Option<Vec<HookSource>>,
     #[serde(default, rename = "x-gh-aw")]
     pub x_gh_aw: Option<Mapping>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScorerDefaults {
     pub model: Option<String>,
@@ -130,31 +148,102 @@ pub struct ScorerDefaults {
     pub x_gh_aw: Option<Mapping>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Blueprint {
+    pub extends: Option<Value>,
     pub worker: Option<String>,
     pub start: Option<BlueprintStart>,
     #[serde(default)]
     pub stages: BTreeMap<String, BlueprintStage>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+/// The entry stage, or conditions that choose one.
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct BlueprintStart {
-    pub to: String,
+    #[serde(default, deserialize_with = "edges")]
+    pub to: Vec<BlueprintEdge>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+/// A leaf stage with a prompt, or a nested scope with its own stages.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BlueprintStage {
+    pub display_name: Option<String>,
+    pub description: Option<String>,
     pub worker: Option<String>,
+    pub extends: Option<Value>,
     pub inputs: Option<String>,
     pub outputs: Option<String>,
-    pub prompt: Option<String>,
+    #[serde(default, deserialize_with = "stage_prompt")]
+    pub prompt: StagePrompt,
     #[serde(default)]
     pub gates: BTreeMap<String, BlueprintGate>,
-    pub to: Option<Value>,
+    #[serde(default, deserialize_with = "edges")]
+    pub to: Vec<BlueprintEdge>,
+    pub start: Option<BlueprintStart>,
+    #[serde(default)]
+    pub stages: BTreeMap<String, BlueprintStage>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+/// Inline text or `{ file: <path> }`. The loader reads `file` into `text`.
+#[derive(Debug, Clone, Default)]
+pub struct StagePrompt {
+    pub text: String,
+    pub file: Option<String>,
+}
+
+/// A transition, taken when its natural-language condition holds.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct BlueprintEdge {
+    pub stage: String,
+    #[serde(default)]
+    pub when: String,
+}
+
+fn stage_prompt<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<StagePrompt, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(StagePrompt::default()),
+        Value::String(text) => Ok(StagePrompt { text, file: None }),
+        Value::Mapping(m) if m.get("file").and_then(Value::as_str).is_some_and(|f| !f.is_empty()) => Ok(StagePrompt {
+            text: String::new(),
+            file: m.get("file").and_then(Value::as_str).map(ToString::to_string),
+        }),
+        _ => Err(serde::de::Error::custom("prompt must be text or { file: <path> }")),
+    }
+}
+
+/// Reads `to: next`, one unconditional edge, or a list of conditional edges.
+fn edges<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<BlueprintEdge>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(Vec::new()),
+        Value::String(stage) => Ok(vec![BlueprintEdge { stage, when: String::new() }]),
+        list => serde_yaml::from_value(list).map_err(serde::de::Error::custom),
+    }
+}
+
+impl Blueprint {
+    /// Finds a stage at any depth, with the worker that runs it: its own, or that of the
+    /// enclosing scope.
+    pub fn stage(&self, name: &str) -> Option<(&BlueprintStage, Option<&str>)> {
+        find_stage(&self.stages, name, self.worker.as_deref())
+    }
+}
+
+fn find_stage<'a>(
+    stages: &'a BTreeMap<String, BlueprintStage>,
+    name: &str,
+    scope_worker: Option<&'a str>,
+) -> Option<(&'a BlueprintStage, Option<&'a str>)> {
+    stages.iter().find_map(|(key, st)| {
+        let worker = st.worker.as_deref().or(scope_worker);
+        if key == name {
+            return Some((st, worker));
+        }
+        find_stage(&st.stages, name, worker)
+    })
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct BlueprintGate {
     pub when: Option<String>,
     pub prompt: Option<String>,
@@ -176,8 +265,13 @@ pub struct Worker {
     pub body: String,
     #[serde(skip)]
     pub skills: BTreeMap<String, Skill>,
+    pub extends: Option<Value>,
+    pub params: Option<Value>,
     pub description: Option<String>,
     pub worker_role: Option<String>,
+    #[serde(default)]
+    pub spawnable_by: Vec<String>,
+    pub hooks: Option<Vec<HookSource>>,
     pub model: Option<String>,
     pub harness: Option<HarnessConfig>,
     pub runner: Option<String>,
@@ -197,6 +291,7 @@ pub struct Automation {
     pub slug: String,
     #[serde(skip)]
     pub body: String,
+    pub extends: Option<Value>,
     pub display_name: Option<String>,
     pub enabled: Option<bool>,
     pub worker: Option<String>,
@@ -217,7 +312,7 @@ pub struct Automation {
     pub x_gh_aw: Option<Mapping>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Trigger {
     pub provider: String,
     pub event: String,
@@ -226,8 +321,9 @@ pub struct Trigger {
     pub schedule: Option<InlineSchedule>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct InlineSchedule {
+    pub name: Option<String>,
     pub cron: String,
     pub timezone: Option<String>,
 }
@@ -237,11 +333,13 @@ pub struct InlineSchedule {
 pub struct Runner {
     #[serde(skip)]
     pub slug: String,
+    pub extends: Option<Value>,
     pub description: Option<String>,
     #[serde(default)]
     pub platform: Platform,
+    /// Null entries are dropped.
     #[serde(default)]
-    pub setup_commands: Vec<String>,
+    pub setup_commands: Vec<Option<String>>,
     pub instance_shape: Option<Mapping>,
     pub capabilities: Option<Mapping>,
     #[serde(default, rename = "x-gh-aw")]
@@ -267,6 +365,7 @@ pub struct Webhook {
     pub signature_scheme: Option<String>,
     #[serde(default)]
     pub secret_name: String,
+    pub delivery_id_header: Option<String>,
     pub enabled: Option<bool>,
 }
 
@@ -282,10 +381,15 @@ pub struct Scorer {
     pub description: Option<String>,
     #[serde(default)]
     pub workers: Vec<String>,
+    #[serde(default)]
+    pub stages: Vec<String>,
+    pub scope_mode: Option<String>,
+    pub extends: Option<Value>,
     pub output: Option<String>,
     #[serde(default)]
-    pub labels: Vec<String>,
+    pub labels: Vec<ScorerLabel>,
     pub passing_score: Option<f64>,
+    pub sampling_rate: Option<f64>,
     pub model: Option<String>,
     pub runner: Option<String>,
     pub secrets: Option<Vec<String>>,
@@ -297,6 +401,16 @@ pub struct Scorer {
     pub x_gh_aw: Option<Mapping>,
 }
 
+/// One classification a scorer can return.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ScorerLabel {
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub score: f64,
+    pub description: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Skill {
     #[serde(default)]
@@ -304,6 +418,9 @@ pub struct Skill {
     pub description: Option<String>,
     #[serde(skip)]
     pub body: String,
+    /// Files next to SKILL.md, relative to it.
+    #[serde(skip)]
+    pub other_files: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -316,6 +433,7 @@ pub struct EffectiveConfig {
     pub mcp_servers: BTreeMap<String, McpServerEntry>,
     pub network_policy: Option<NetworkPolicy>,
     pub required_repos: Vec<Repository>,
+    pub hooks: Vec<HookSource>,
     pub skills: Vec<Skill>,
     pub x_gh_aw: Mapping,
 }
@@ -360,13 +478,26 @@ pub fn load(root_dir: &Path) -> Result<FactoryBundle> {
         .with_context(|| format!("resolve factory root {}", root_dir.display()))?;
     let factory_raw = fs::read_to_string(root.join("factory.yaml"))
         .with_context(|| format!("read {}", root.join("factory.yaml").display()))?;
-    let factory: Factory =
-        serde_yaml::from_str(&factory_raw).context("parse factory.yaml")?;
+    let mut load_issues = Vec::new();
+    let mut factory: Factory = decode(&mut load_issues, "factory.yaml", &factory_raw).context("parse factory.yaml")?;
     if factory.extends.is_some() {
         bail!("factory.yaml: extends is not supported by this compiler; use the Go version (acke/ofs-to-ghaw)");
     }
 
+    if root.join("imports").exists() {
+        load_issues.push(Issue {
+            severity: "error",
+            path: "imports/".into(),
+            message: "imports of shared components are not supported".into(),
+        });
+    }
+    if let Some(bp) = &mut factory.blueprint {
+        read_stage_prompts(&root, &mut bp.stages)?;
+    }
+
     let mut bundle = FactoryBundle {
+        has_benchmarks: root.join("benchmarks").exists(),
+        load_issues,
         root_dir: root.clone(),
         factory,
         workers: BTreeMap::new(),
@@ -389,33 +520,109 @@ pub fn load(root_dir: &Path) -> Result<FactoryBundle> {
     Ok(bundle)
 }
 
+/// Parses YAML. A key the spec does not define is a warning, because a misspelled one would
+/// otherwise be ignored. Keys starting with x- are extensions.
+fn decode<T: serde::de::DeserializeOwned>(issues: &mut Vec<Issue>, path: &str, raw: &str) -> Result<T> {
+    let value = serde_ignored::deserialize(serde_yaml::Deserializer::from_str(raw), |key| {
+        if let serde_ignored::Path::Map { key, .. } = key
+            && !key.starts_with("x-")
+        {
+            issues.push(Issue {
+                severity: "warning",
+                path: path.into(),
+                message: format!("unknown key {key:?} is ignored"),
+            });
+        }
+    })?;
+    Ok(value)
+}
+
+/// Loads `prompt: { file }` references, which must stay inside the factory.
+fn read_stage_prompts(root: &Path, stages: &mut BTreeMap<String, BlueprintStage>) -> Result<()> {
+    for (name, st) in stages {
+        if let Some(file) = &st.prompt.file {
+            if !is_local(Path::new(file)) {
+                bail!("stage {name}: prompt file {file:?} must be inside the factory");
+            }
+            st.prompt.text = fs::read_to_string(root.join(file))
+                .with_context(|| format!("stage {name}: read prompt {file}"))?
+                .trim()
+                .to_string();
+        }
+        read_stage_prompts(root, &mut st.stages)?;
+    }
+    Ok(())
+}
+
+/// Whether a relative path stays below the directory it is joined to.
+fn is_local(path: &Path) -> bool {
+    let mut depth = 0i32;
+    path.components().all(|c| {
+        match c {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => depth -= 1,
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+        depth >= 0
+    })
+}
+
+fn sorted_entries(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut paths = fs::read_dir(dir)
+        .with_context(|| format!("read {}", dir.display()))?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    paths.sort();
+    Ok(paths)
+}
+
+/// Finds SKILL.md files at any depth. A directory inside a skill belongs to it.
 fn load_skills_dir(dir: &Path, out: &mut BTreeMap<String, Skill>) -> Result<()> {
     if !dir.exists() {
         return Ok(());
     }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
+    for path in sorted_entries(dir)? {
+        if !path.is_dir() {
             continue;
         }
-        let slug = entry.file_name().to_string_lossy().to_string();
-        let path = entry.path().join("SKILL.md");
-        if !path.exists() {
-            continue;
+        if path.join("SKILL.md").exists() {
+            let skill = load_skill(&path)?;
+            out.insert(skill.name.clone(), skill);
+        } else {
+            load_skills_dir(&path, out)?;
         }
-        let raw = fs::read_to_string(&path)?;
-        let (fm, body) = parse_frontmatter(&raw)
-            .with_context(|| format!("parse {}", path.display()))?;
-        let mut skill: Skill = match fm {
-            Some(f) if !f.trim().is_empty() => serde_yaml::from_str(f)
-                .with_context(|| format!("unmarshal {}", path.display()))?,
-            _ => Skill::default(),
-        };
-        if skill.name.is_empty() {
-            skill.name = slug;
+    }
+    Ok(())
+}
+
+fn load_skill(dir: &Path) -> Result<Skill> {
+    let path = dir.join("SKILL.md");
+    let raw = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let (fm, body) = parse_frontmatter(&raw).with_context(|| format!("parse {}", path.display()))?;
+    let mut skill: Skill = match fm {
+        Some(f) if !f.trim().is_empty() => {
+            serde_yaml::from_str(f).with_context(|| format!("unmarshal {}", path.display()))?
         }
-        skill.body = body;
-        out.insert(skill.name.clone(), skill);
+        _ => Skill::default(),
+    };
+    if skill.name.is_empty() {
+        skill.name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    }
+    skill.body = body;
+    list_files(dir, "", &mut skill.other_files)?;
+    skill.other_files.retain(|f| f != "SKILL.md");
+    Ok(skill)
+}
+
+fn list_files(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<()> {
+    for path in sorted_entries(dir)? {
+        let name = format!("{prefix}{}", path.file_name().unwrap_or_default().to_string_lossy());
+        if path.is_dir() {
+            list_files(&path, &format!("{name}/"), out)?;
+        } else {
+            out.push(name);
+        }
     }
     Ok(())
 }
@@ -439,7 +646,7 @@ fn load_workers(root: &Path, bundle: &mut FactoryBundle) -> Result<()> {
         let (fm, body) = parse_frontmatter(&raw)
             .with_context(|| format!("parse {}", path.display()))?;
         let mut worker: Worker = match fm {
-            Some(f) if !f.trim().is_empty() => serde_yaml::from_str(f)
+            Some(f) if !f.trim().is_empty() => decode(&mut bundle.load_issues, &format!("workers/{slug}/worker.md"), f)
                 .with_context(|| format!("unmarshal {}", path.display()))?,
             _ => Worker::default(),
         };
@@ -470,7 +677,7 @@ fn load_automations(root: &Path, bundle: &mut FactoryBundle) -> Result<()> {
         let (fm, body) = parse_frontmatter(&raw)
             .with_context(|| format!("parse {}", path.display()))?;
         let mut auto: Automation = match fm {
-            Some(f) if !f.trim().is_empty() => serde_yaml::from_str(f)
+            Some(f) if !f.trim().is_empty() => decode(&mut bundle.load_issues, &format!("automations/{slug}/automation.md"), f)
                 .with_context(|| format!("unmarshal {}", path.display()))?,
             _ => Automation::default(),
         };
@@ -501,7 +708,7 @@ fn load_runners(root: &Path, bundle: &mut FactoryBundle) -> Result<()> {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_string();
-        let mut runner: Runner = serde_yaml::from_str(&fs::read_to_string(&path)?)
+        let mut runner: Runner = decode(&mut bundle.load_issues, &format!("runners/{slug}.{ext}"), &fs::read_to_string(&path)?)
             .with_context(|| format!("unmarshal {}", path.display()))?;
         runner.slug = slug.clone();
         bundle.runners.insert(slug, runner);
@@ -529,7 +736,7 @@ fn load_webhooks(root: &Path, bundle: &mut FactoryBundle) -> Result<()> {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_string();
-        let mut wh: Webhook = serde_yaml::from_str(&fs::read_to_string(&path)?)
+        let mut wh: Webhook = decode(&mut bundle.load_issues, &format!("webhooks/{slug}.{ext}"), &fs::read_to_string(&path)?)
             .with_context(|| format!("unmarshal {}", path.display()))?;
         wh.slug = slug.clone();
         bundle.webhooks.insert(slug, wh);
@@ -556,7 +763,7 @@ fn load_scorers(root: &Path, bundle: &mut FactoryBundle) -> Result<()> {
         let (fm, body) = parse_frontmatter(&raw)
             .with_context(|| format!("parse {}", path.display()))?;
         let mut sc: Scorer = match fm {
-            Some(f) if !f.trim().is_empty() => serde_yaml::from_str(f)
+            Some(f) if !f.trim().is_empty() => decode(&mut bundle.load_issues, &format!("scorers/{slug}/scorer.md"), f)
                 .with_context(|| format!("unmarshal {}", path.display()))?,
             _ => Scorer::default(),
         };
@@ -605,7 +812,7 @@ impl FactoryBundle {
         let mut model: Option<String> = None;
         let mut harness: Option<HarnessConfig> = None;
         let mut runner_name: Option<String> = None;
-
+        let mut hooks = Vec::new();
 
         if let Some(wd) = self
             .factory
@@ -626,10 +833,16 @@ impl FactoryBundle {
             if let Some(np) = &wd.network_policy {
                 network_policy = Some(np.clone());
             }
+            hooks = wd.hooks.clone().unwrap_or_default();
             x_gh_aw = merge_ghaw(&x_gh_aw, wd.x_gh_aw.as_ref());
         }
 
-        let worker = match &a.worker {
+        // The automation's worker, else the stage's, else the foreman (OFS §5.4).
+        let stage_worker = || {
+            let (_, worker) = self.factory.blueprint.as_ref()?.stage(a.stage.as_deref()?)?;
+            worker
+        };
+        let worker = match a.worker.as_deref().filter(|w| !w.is_empty()).or_else(stage_worker) {
             Some(name) => self.workers.get(name).cloned(),
             None => self.foreman().cloned(),
         };
@@ -648,8 +861,13 @@ impl FactoryBundle {
             if let Some(np) = &w.network_policy {
                 network_policy = Some(np.clone());
             }
+            if let Some(v) = &w.hooks {
+                hooks = v.clone();
+            }
             x_gh_aw = merge_ghaw(&x_gh_aw, w.x_gh_aw.as_ref());
         }
+        // A worker cannot remove factory-level hooks.
+        hooks.extend(self.factory.hooks.clone());
 
         (model, harness) = override_model(model, harness, a.model.as_ref(), a.harness.as_ref());
         if let Some(r) = &a.runner {
@@ -694,6 +912,7 @@ impl FactoryBundle {
             mcp_servers,
             network_policy,
             required_repos,
+            hooks,
             skills: skill_map.into_values().collect(),
             x_gh_aw,
         }
@@ -751,6 +970,7 @@ impl FactoryBundle {
             mcp_servers,
             network_policy,
             required_repos: Vec::new(),
+            hooks: Vec::new(),
             skills: Vec::new(),
             x_gh_aw,
         }
@@ -758,7 +978,7 @@ impl FactoryBundle {
 }
 
 pub fn validate(b: &FactoryBundle) -> Vec<Issue> {
-    let mut issues = Vec::new();
+    let mut issues = b.load_issues.clone();
     let add = |issues: &mut Vec<Issue>, severity: &'static str, path: &str, msg: String| {
         issues.push(Issue {
             severity,
@@ -814,18 +1034,12 @@ pub fn validate(b: &FactoryBundle) -> Vec<Issue> {
         {
             add(&mut issues, "error", "factory.yaml", format!("blueprint.worker {w:?} not found in workers/"));
         }
-        if let Some(st) = &bp.start
-            && !bp.stages.contains_key(&st.to)
-        {
-            add(&mut issues, "error", "factory.yaml", format!("blueprint.start.to {:?} not found in blueprint.stages", st.to));
+        if bp.extends.is_some() {
+            add(&mut issues, "error", "factory.yaml", "blueprint.extends is not supported".into());
         }
-        for (s_name, st) in &bp.stages {
-            if let Some(w) = &st.worker
-                && !b.workers.contains_key(w)
-            {
-                add(&mut issues, "error", "factory.yaml", format!("blueprint.stages.{s_name}.worker {w:?} not found in workers/"));
-            }
-        }
+        validate_scope(b, "blueprint", bp.start.as_ref(), &bp.stages, &mut |msg| {
+            add(&mut issues, "error", "factory.yaml", msg);
+        });
     }
 
     for (slug, a) in &b.automations {
@@ -841,11 +1055,12 @@ pub fn validate(b: &FactoryBundle) -> Vec<Issue> {
             add(&mut issues, "error", &p, format!("unknown runner {r:?}"));
         }
         if let Some(st) = &a.stage {
-            let has_stage = b.stages.contains_key(st)
-                || b.factory
-                    .blueprint
-                    .as_ref()
-                    .is_some_and(|bp| bp.stages.contains_key(st));
+            if a.worker.is_some() || a.model.is_some() || a.harness.is_some() || a.runner.is_some()
+                || a.secrets.is_some() || a.mcp_servers.is_some() || !a.required_repos.is_empty()
+            {
+                add(&mut issues, "error", &p, "an automation with a stage cannot set worker, model, harness, runner, secrets, mcpServers or requiredRepos (OFS §5.4)".into());
+            }
+            let has_stage = b.stages.contains_key(st) || b.factory.blueprint.as_ref().is_some_and(|bp| bp.stage(st).is_some());
             if !has_stage {
                 add(&mut issues, "error", &p, format!("unknown stage {st:?}"));
             }
@@ -866,6 +1081,16 @@ pub fn validate(b: &FactoryBundle) -> Vec<Issue> {
         }
     }
 
+    let extended = (b.workers.iter().map(|(slug, w)| (format!("workers/{slug}/worker.md"), &w.extends)))
+        .chain(b.automations.iter().map(|(slug, a)| (format!("automations/{slug}/automation.md"), &a.extends)))
+        .chain(b.runners.iter().map(|(slug, r)| (format!("runners/{slug}.yaml"), &r.extends)))
+        .chain(b.scorers.iter().map(|(slug, sc)| (format!("scorers/{slug}/scorer.md"), &sc.extends)));
+    for (path, extends) in extended {
+        if extends.is_some() {
+            add(&mut issues, "error", &path, "extends is not supported here".into());
+        }
+    }
+
     for (slug, wh) in &b.webhooks {
         if wh.secret_name.trim().is_empty() {
             add(&mut issues, "error", &format!("webhooks/{slug}.yaml"), "secretName is required".into());
@@ -877,6 +1102,7 @@ pub fn validate(b: &FactoryBundle) -> Vec<Issue> {
         if sc.name.trim().is_empty() {
             add(&mut issues, "error", &p, "name is required".into());
         }
+        validate_scorer(b, sc, &mut |msg| add(&mut issues, "error", &p, msg));
         if let Some(r) = &sc.runner
             && !b.runners.contains_key(r)
         {
@@ -892,6 +1118,68 @@ pub fn validate(b: &FactoryBundle) -> Vec<Issue> {
     issues
 }
 
+/// Checks a scorer's target and labels.
+fn validate_scorer(b: &FactoryBundle, sc: &Scorer, err: &mut dyn FnMut(String)) {
+    let scope_mode = sc.scope_mode.as_deref().is_some_and(|m| !m.is_empty());
+    let targets = [!sc.workers.is_empty(), !sc.stages.is_empty(), scope_mode];
+    if targets.iter().filter(|set| **set).count() != 1 {
+        err("set exactly one of workers, stages, or scopeMode: task".into());
+    }
+    for name in &sc.stages {
+        if b.factory.blueprint.as_ref().and_then(|bp| bp.stage(name)).is_none() {
+            err(format!("unknown stage {name:?} in scorer.stages"));
+        }
+    }
+    let Some(passing) = sc.passing_score else {
+        return err("passingScore is required".into());
+    };
+    if sc.labels.len() < 2 {
+        return err("labels needs at least 2 entries".into());
+    }
+    for (i, l) in sc.labels.iter().enumerate() {
+        if sc.labels[..i].iter().any(|other| other.value == l.value) {
+            err(format!("label {:?} is used more than once", l.value));
+        }
+    }
+    let passes = |l: &ScorerLabel| l.score >= passing;
+    if sc.labels.iter().all(passes) || !sc.labels.iter().any(passes) {
+        err("labels needs one score at or above passingScore and one below passingScore".into());
+    }
+}
+
+/// Checks a scope's references. It starts at one of its own stages, and transitions target
+/// a sibling stage or "end".
+fn validate_scope(
+    b: &FactoryBundle,
+    at: &str,
+    start: Option<&BlueprintStart>,
+    stages: &BTreeMap<String, BlueprintStage>,
+    err: &mut dyn FnMut(String),
+) {
+    for edge in start.iter().flat_map(|s| &s.to) {
+        if !stages.contains_key(&edge.stage) {
+            err(format!("{at}: start.to {:?} is not one of its stages", edge.stage));
+        }
+    }
+    for (name, st) in stages {
+        let at = format!("blueprint stage {name}");
+        if st.extends.is_some() {
+            err(format!("{at}: extends is not supported"));
+        }
+        if let Some(w) = &st.worker
+            && !b.workers.contains_key(w)
+        {
+            err(format!("{at}: worker {w:?} not found in workers/"));
+        }
+        for edge in &st.to {
+            if edge.stage != "end" && !stages.contains_key(&edge.stage) {
+                err(format!("{at}: transition to unknown stage {:?}", edge.stage));
+            }
+        }
+        validate_scope(b, &at, st.start.as_ref(), &st.stages, err);
+    }
+}
+
 pub fn has_errors(issues: &[Issue]) -> bool {
     issues.iter().any(|i| i.severity == "error")
 }
@@ -904,7 +1192,7 @@ fn override_model(
     over_model: Option<&String>,
     over: Option<&HarnessConfig>,
 ) -> (Option<String>, Option<HarnessConfig>) {
-    match (over_model, over) {
+    match (over_model.filter(|m| !m.is_empty()), over) {
         (Some(m), _) => (Some(m.clone()), over.cloned()),
         (None, Some(_)) => (None, merge_harness(harness, over)),
         (None, None) => (model, harness),
@@ -922,7 +1210,7 @@ fn merge_harness(base: Option<HarnessConfig>, over: Option<&HarnessConfig>) -> O
         }
         out.harness_type = Some(t.clone());
     }
-    if let Some(m) = &o.model {
+    if let Some(m) = o.model.as_ref().filter(|m| !m.is_empty()) {
         out.model = Some(m.clone());
     }
     if let Some(rl) = &o.reasoning_level {

@@ -1,4 +1,6 @@
-use crate::ofs::{Automation, Blueprint, BlueprintStage, EffectiveConfig, FactoryBundle, McpServerEntry, NetworkPolicy, Scorer, StageFile, merge_ghaw};
+use crate::blueprint;
+use crate::ofs::{Automation, EffectiveConfig, FactoryBundle, McpServerEntry, NetworkPolicy, Scorer, merge_ghaw};
+use crate::stages::{Handoff, WorkflowRun, context_input, plan_runs};
 use anyhow::{Context, Result, bail};
 use serde_yaml::{Mapping, Value};
 use std::collections::BTreeMap;
@@ -80,14 +82,11 @@ fn skip_reason(ext: &Mapping, target: Option<&str>) -> Result<Option<String>> {
 pub fn compile(bundle: &FactoryBundle, opts: &Options) -> Result<CompileResult> {
     let mut res = CompileResult::default();
 
-    if !bundle.factory.hooks.is_empty() {
+    if bundle.has_benchmarks {
         res.diagnostics.push(Diagnostic {
             level: "info",
-            source: "factory.yaml".into(),
-            message: format!(
-                "{} hook source(s) declared; gh-aw enforces security via safe-outputs and protected-files rather than runtime hooks",
-                bundle.factory.hooks.len()
-            ),
+            source: "benchmarks/".into(),
+            message: "benchmarks are not compiled".into(),
         });
     }
     if !bundle.factory.cloud_providers.is_empty() {
@@ -98,7 +97,7 @@ pub fn compile(bundle: &FactoryBundle, opts: &Options) -> Result<CompileResult> 
         });
     }
 
-    let mut workflow_names = Vec::new();
+    let mut compiled: Vec<(WorkflowRun, String)> = Vec::new();
     for (slug, auto) in &bundle.automations {
         let reason = if auto.enabled == Some(false) {
             Some("enabled is false".into())
@@ -114,10 +113,16 @@ pub fn compile(bundle: &FactoryBundle, opts: &Options) -> Result<CompileResult> 
             });
             continue;
         }
-        let (gf, wf_name, diags) = compile_automation(bundle, auto, opts)?;
-        res.files.push(gf);
-        workflow_names.push(wf_name);
-        res.diagnostics.extend(diags);
+        let plan = plan_runs(bundle, auto, opts).with_context(|| format!("automation {slug}"))?;
+        res.files.extend(plan.plain);
+        res.diagnostics.extend(plan.diagnostics);
+        for run in plan.runs {
+            let (gf, wf_name, diags) = compile_automation(bundle, &run, opts)
+                .with_context(|| format!("automation {}", run.automation.slug))?;
+            res.files.push(gf);
+            res.diagnostics.extend(diags);
+            compiled.push((run, wf_name));
+        }
     }
 
     if opts.include_scorers {
@@ -133,12 +138,17 @@ pub fn compile(bundle: &FactoryBundle, opts: &Options) -> Result<CompileResult> 
                 });
                 continue;
             }
-            let (gf, diags) = compile_scorer(bundle, sc, &workflow_names, opts)?;
+            let (gf, diags) = compile_scorer(bundle, sc, &compiled, opts)?;
             res.files.push(gf);
             res.diagnostics.extend(diags);
         }
     }
 
+    for (i, f) in res.files.iter().enumerate() {
+        if res.files[..i].iter().any(|other| other.rel_path == f.rel_path) {
+            bail!("two workflows would be written to {}; rename an automation or stage", f.rel_path);
+        }
+    }
     Ok(res)
 }
 
@@ -188,6 +198,19 @@ impl TriggerGuard {
     }
 }
 
+/// Expands the OFS cron shorthands, which GitHub Actions does not accept.
+fn expand_cron(cron: &str) -> Result<&str> {
+    Ok(match cron {
+        "@annually" | "@yearly" => "0 0 1 1 *",
+        "@monthly" => "0 0 1 * *",
+        "@weekly" => "0 0 * * 0",
+        "@daily" | "@midnight" => "0 0 * * *",
+        "@hourly" => "0 * * * *",
+        _ if cron.starts_with('@') => bail!("schedule {cron:?} is not supported; use a five-field cron expression"),
+        _ => cron,
+    })
+}
+
 fn pr_action(event: &str) -> Option<&'static str> {
     Some(match event {
         "pull_request_opened" => "opened",
@@ -207,7 +230,7 @@ fn issue_action(event: &str) -> Option<&'static str> {
     })
 }
 
-fn compile_triggers(a: &Automation, fork_guard: bool) -> TriggerCompiled {
+fn compile_triggers(a: &Automation, fork_guard: bool) -> Result<TriggerCompiled> {
     let mut on = Mapping::new();
     let mut diagnostics = Vec::new();
     let mut is_pr = false;
@@ -308,7 +331,7 @@ fn compile_triggers(a: &Automation, fork_guard: bool) -> TriggerCompiled {
                     && !sched.cron.trim().is_empty()
                 {
                     let mut m = Mapping::new();
-                    m.insert(v_str("cron"), v_str(&sched.cron));
+                    m.insert(v_str("cron"), v_str(expand_cron(sched.cron.trim())?));
                     if let Some(tz) = sched.timezone.as_deref().filter(|tz| !tz.is_empty()) {
                         m.insert(v_str("timezone"), v_str(tz));
                     }
@@ -377,12 +400,12 @@ fn compile_triggers(a: &Automation, fork_guard: bool) -> TriggerCompiled {
         on.insert(v_str("workflow_dispatch"), Value::Mapping(Mapping::new()));
     }
 
-    TriggerCompiled {
+    Ok(TriggerCompiled {
         on,
         if_expr: join_guards(&guards),
         is_pr,
         diagnostics,
-    }
+    })
 }
 
 /// ORs triggers together, so one trigger's filter never blocks another.
@@ -443,7 +466,7 @@ fn label_filter(filter: &BTreeMap<String, Value>) -> (Vec<String>, &'static str)
     (Vec::new(), "")
 }
 
-fn warning(source: &str, message: String) -> Diagnostic {
+pub(crate) fn warning(source: &str, message: String) -> Diagnostic {
     Diagnostic {
         level: "warning",
         source: source.into(),
@@ -696,10 +719,10 @@ fn has_write_output(so: &Mapping) -> bool {
 }
 
 /// Overlays x-gh-aw on the compiled frontmatter. compile_engine has already resolved
-/// engine; enabled, fork-guard and protected-files are compiler settings.
+/// engine; enabled, fork-guard, protected-files and split-stages are compiler settings.
 fn apply_extension(fm: &Mapping, ext: &Mapping) -> Mapping {
     let mut ext = ext.clone();
-    for k in ["enabled", "engine", "fork-guard", "protected-files"] {
+    for k in ["enabled", "engine", "fork-guard", "protected-files", "split-stages"] {
         ext.remove(k);
     }
     merge_ghaw(fm, Some(&ext))
@@ -742,6 +765,13 @@ fn unmapped_settings(source: &str, eff: &EffectiveConfig) -> Vec<Diagnostic> {
             .collect();
         diags.push(warning(source, format!("requiredRepos ({}) are not checked out", names.join(", "))));
     }
+    for sk in eff.skills.iter().filter(|sk| !sk.other_files.is_empty()) {
+        diags.push(warning(source, format!(
+            "skill {}: only the SKILL.md text reaches the agent, not {}",
+            sk.name,
+            sk.other_files.join(", ")
+        )));
+    }
     if let Some(r) = &eff.runner {
         let set = |m: &Option<Mapping>| m.as_ref().is_some_and(|m| !m.is_empty());
         let ignored: Vec<&str> = [
@@ -767,19 +797,27 @@ fn unmapped_settings(source: &str, eff: &EffectiveConfig) -> Vec<Diagnostic> {
 
 fn compile_automation(
     bundle: &FactoryBundle,
-    a: &Automation,
+    run: &WorkflowRun,
     opts: &Options,
 ) -> Result<(GeneratedFile, String, Vec<Diagnostic>)> {
+    let a = &run.automation;
+    let handoff = run.handoff.as_ref();
     let eff = bundle.resolve_automation(a);
     let mut diags = Vec::new();
+    if !eff.hooks.is_empty() || (handoff.is_none() && blueprint::stages_have_hooks(bundle, a, &eff)) {
+        bail!("hooks apply to this automation, but gh-aw cannot run them, and OFS §4 requires rejecting the run. Remove the hooks, or set x-gh-aw.enabled: false");
+    }
 
     let fork_guard = match eff.x_gh_aw.get("fork-guard") {
         None => opts.fork_guard,
         Some(Value::Bool(b)) => *b,
-        Some(v) => bail!("automation {}: x-gh-aw.fork-guard must be true or false, got {v:?}", a.slug),
+        Some(v) => bail!("x-gh-aw.fork-guard must be true or false, got {v:?}"),
     };
-    let protected = protected_files(&eff.x_gh_aw).with_context(|| format!("automation {}", a.slug))?;
-    let trig = compile_triggers(a, fork_guard);
+    let protected = protected_files(&eff.x_gh_aw)?;
+    let mut trig = compile_triggers(a, fork_guard)?;
+    if handoff.is_some_and(|h| h.stage) {
+        trig.on = v_map([("workflow_dispatch", v_map([("inputs", v_map([("context", context_input())]).into())]).into())]);
+    }
     diags.extend(trig.diagnostics);
 
     let eng = compile_engine(&a.slug, &eff, &opts.default_engine);
@@ -844,18 +882,21 @@ fn compile_automation(
     }
     fm.insert(v_str("tools"), Value::Mapping(tools));
 
-    apply_execution(&mut fm, &eff, eng.engine, eng.extra_hosts)
-        .with_context(|| format!("automation {}", a.slug))?;
+    apply_execution(&mut fm, &eff, eng.engine, eng.extra_hosts)?;
     fm.insert(v_str("safe-outputs"), Value::Mapping(safe_out));
 
-    let fm = apply_extension(&fm, &eff.x_gh_aw);
+    let mut fm = apply_extension(&fm, &eff.x_gh_aw);
+    match handoff {
+        Some(h) => h.apply(&mut fm)?,
+        None => diags.extend(blueprint::limits(bundle, a, &eff)),
+    }
     // Scorers reference workflows by name; gh-aw uses the H1 title unless name is set.
     let wf_name = match fm.get("name").and_then(Value::as_str) {
         Some(name) if !name.is_empty() => name.to_string(),
         _ => title.clone(),
     };
 
-    let body = render_automation_body(bundle, a, &eff, &title, trig.is_pr, &protected);
+    let body = render_automation_body(bundle, a, handoff, &eff, &title, trig.is_pr, &protected);
     let content = render_markdown(&fm, &body)?;
     Ok((
         GeneratedFile {
@@ -867,10 +908,24 @@ fn compile_automation(
     ))
 }
 
+/// Whether a scorer targets this workflow. One agent plays every stage unless stages are
+/// split, so its workflow covers all of them.
+fn scored_by(run: &WorkflowRun, bundle: &FactoryBundle, sc: &Scorer) -> bool {
+    let eff = bundle.resolve_automation(&run.automation);
+    if !sc.workers.is_empty() {
+        return eff.worker.is_some_and(|w| sc.workers.contains(&w.slug));
+    }
+    match &run.automation.stage {
+        _ if sc.stages.is_empty() => true,
+        Some(stage) => sc.stages.contains(stage),
+        None => run.handoff.is_none() && blueprint::follows(bundle, &eff),
+    }
+}
+
 fn compile_scorer(
     bundle: &FactoryBundle,
     sc: &Scorer,
-    workflow_names: &[String],
+    runs: &[(WorkflowRun, String)],
     opts: &Options,
 ) -> Result<(GeneratedFile, Vec<Diagnostic>)> {
     let eff = bundle.resolve_scorer(sc);
@@ -879,9 +934,31 @@ fn compile_scorer(
 
     let mut on = Mapping::new();
     on.insert(v_str("workflow_dispatch"), Value::Mapping(Mapping::new()));
+    let matching: Vec<_> = runs.iter().filter(|(run, _)| scored_by(run, bundle, sc)).collect();
+    let mut workflow_names: Vec<String> = matching.iter().map(|(_, name)| name.clone()).collect();
+    let on_prs: Vec<&str> = matching
+        .iter()
+        .filter(|(run, _)| run.automation.triggers.iter().any(|t| pr_action(&t.event).is_some()))
+        .map(|(run, _)| run.automation.slug.as_str())
+        .collect();
+    if sc.sampling_rate == Some(0.0) {
+        workflow_names.clear(); // OFS §5.7: 0 disables automatic scoring
+    } else if workflow_names.is_empty() {
+        eng.diagnostics.push(warning(&sc.slug, "no generated workflow matches its workers or stages, so it can only run by hand".into()));
+    } else if !on_prs.is_empty() && !eff.x_gh_aw.contains_key("on") {
+        // gh-aw rejects workflow_run without specific branches, and a pull request run
+        // belongs to the pull request's branch.
+        eng.diagnostics.push(warning(&sc.slug, format!(
+            "only runs on main are scored, so pull request runs of {} are not; set x-gh-aw.on.workflow_run to add branches",
+            on_prs.join(", ")
+        )));
+    }
+    if let Some(rate) = sc.sampling_rate.filter(|r| *r > 0.0 && *r < 100.0) {
+        eng.diagnostics.push(warning(&sc.slug, format!("samplingRate {rate} is not applied; every matching run is scored")));
+    }
     if !workflow_names.is_empty() {
         let mut wr = Mapping::new();
-        wr.insert(v_str("workflows"), v_strings(workflow_names));
+        wr.insert(v_str("workflows"), v_strings(&workflow_names));
         wr.insert(v_str("types"), v_str_seq(&["completed"]));
         wr.insert(v_str("branches"), v_str_seq(&["main"]));
         on.insert(v_str("workflow_run"), Value::Mapping(wr));
@@ -932,7 +1009,14 @@ fn compile_scorer(
         let _ = writeln!(body, "- **Output format**: `{out}`");
     }
     if !sc.labels.is_empty() {
-        let _ = writeln!(body, "- **Labels**: `{}`", sc.labels.join("`, `"));
+        body.push_str("- **Labels**, answer with exactly one:\n");
+        for l in &sc.labels {
+            let _ = write!(body, "  - `{}` (score {})", l.value, l.score);
+            if let Some(d) = l.description.as_deref().filter(|d| !d.is_empty()) {
+                let _ = write!(body, ": {}", d.trim());
+            }
+            body.push('\n');
+        }
     }
     if !sc.body.is_empty() {
         let _ = writeln!(body, "\n## Rubric\n\n{}", sc.body);
@@ -969,6 +1053,7 @@ fn apply_execution(
         let steps: Vec<Value> = r
             .setup_commands
             .iter()
+            .flatten()
             .enumerate()
             .map(|(i, cmd)| {
                 let mut m = Mapping::new();
@@ -1032,12 +1117,17 @@ fn compile_mcp(servers: &BTreeMap<String, McpServerEntry>) -> (Mapping, Vec<Stri
 }
 
 fn compile_network(np: Option<&NetworkPolicy>, extra_hosts: &[String]) -> Value {
-    let mut allowed = vec!["defaults".to_string()];
+    // An empty policy denies everything; MCP servers and the engine still need their hosts.
+    let deny_all = np.is_some_and(|p| p.allowed_hosts.is_empty() && p.denied_hosts.is_empty());
+    if deny_all && extra_hosts.is_empty() {
+        return Value::Mapping(Mapping::new());
+    }
+    let mut allowed = if deny_all { Vec::new() } else { vec!["defaults".to_string()] };
     let (hosts, blocked) = np.map_or((&[][..], &[][..]), |p| (&p.allowed_hosts[..], &p.denied_hosts[..]));
     for h in hosts.iter().chain(extra_hosts) {
         push_unique(&mut allowed, h);
     }
-    if allowed.len() == 1 && blocked.is_empty() {
+    if allowed == ["defaults"] && blocked.is_empty() {
         return v_str("defaults");
     }
     let mut m = Mapping::new();
@@ -1051,6 +1141,7 @@ fn compile_network(np: Option<&NetworkPolicy>, extra_hosts: &[String]) -> Value 
 fn render_automation_body(
     bundle: &FactoryBundle,
     a: &Automation,
+    handoff: Option<&Handoff>,
     eff: &EffectiveConfig,
     title: &str,
     is_pr: bool,
@@ -1083,21 +1174,13 @@ fn render_automation_body(
         let _ = writeln!(sb, "## Worker instructions ({})\n\n{}\n", w.slug, w.body);
     }
 
-    if let Some(stage_name) = &a.stage {
-        if let Some(sf) = bundle.stages.get(stage_name) {
-            let _ = writeln!(sb, "## Stage: {stage_name}\n\n{}\n", sf.body);
-        } else if let Some(st) = bundle
-            .factory
-            .blueprint
-            .as_ref()
-            .and_then(|bp| bp.stages.get(stage_name))
-        {
-            render_stage(&mut sb, stage_name, st);
-        }
-    } else if let Some(bp) = &bundle.factory.blueprint
-        && !bp.stages.is_empty()
-    {
-        render_blueprint(&mut sb, bp, &bundle.stages);
+    if let Some(h) = handoff {
+        h.render(&mut sb, bundle, a.stage.as_deref());
+    } else if let Some(stage) = &a.stage {
+        sb.push_str("## Blueprint stage\n\n");
+        blueprint::render_stage(&mut sb, bundle, stage, true);
+    } else if blueprint::follows(bundle, eff) {
+        blueprint::render(&mut sb, bundle);
     }
 
     if !protected.is_empty() {
@@ -1122,67 +1205,13 @@ fn render_automation_body(
     format!("{}\n", sb.trim())
 }
 
-fn render_blueprint(sb: &mut String, bp: &Blueprint, stage_files: &BTreeMap<String, StageFile>) {
-    sb.push_str("## Blueprint workflow\n\n");
-    if let Some(start) = &bp.start {
-        let _ = writeln!(sb, "Start at stage **`{}`** and follow transitions in order.\n", start.to);
-    }
-    for (name, st) in &bp.stages {
-        render_stage(sb, name, st);
-        if let Some(sf) = stage_files.get(name)
-            && !sf.body.is_empty()
-        {
-            let _ = writeln!(sb, "{}\n", sf.body);
-        }
-    }
-}
-
-fn render_stage(sb: &mut String, name: &str, st: &BlueprintStage) {
-    let _ = writeln!(sb, "### Stage: {name}\n");
-    if let Some(v) = &st.inputs {
-        let _ = writeln!(sb, "- **Inputs**: {}", v.trim());
-    }
-    if let Some(v) = &st.outputs {
-        let _ = writeln!(sb, "- **Outputs**: {}", v.trim());
-    }
-    if let Some(v) = &st.prompt {
-        let _ = writeln!(sb, "- **Instructions**: {}", v.trim());
-    }
-    for (gn, g) in &st.gates {
-        let _ = writeln!(
-            sb,
-            "- **Human gate `{gn}`**: when {} — pause and request human input ({}).",
-            g.when.as_deref().unwrap_or("").trim(),
-            g.prompt.as_deref().unwrap_or("").trim()
-        );
-    }
-    if let Some(to) = &st.to {
-        match to {
-            Value::String(s) if !s.is_empty() => {
-                let _ = writeln!(sb, "- **Next**: `{s}`");
-            }
-            Value::Sequence(seq) => {
-                for item in seq {
-                    if let Value::Mapping(m) = item {
-                        let target = m.get(v_str("stage")).and_then(Value::as_str).unwrap_or("");
-                        let when = m.get(v_str("when")).and_then(Value::as_str).unwrap_or("");
-                        let _ = writeln!(sb, "- **Transition to `{target}`**: {}", when.trim());
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    sb.push('\n');
-}
-
 fn render_markdown(fm: &Mapping, body: &str) -> Result<String> {
     let yaml = serde_yaml::to_string(&Value::Mapping(fm.clone()))
         .context("encode frontmatter YAML")?;
     Ok(format!("---\n{yaml}---\n\n{body}"))
 }
 
-fn v_str(s: &str) -> Value {
+pub(crate) fn v_str(s: &str) -> Value {
     Value::String(s.to_string())
 }
 
@@ -1190,7 +1219,11 @@ fn v_str_seq(items: &[&str]) -> Value {
     Value::Sequence(items.iter().map(|s| v_str(s)).collect())
 }
 
-fn v_strings(items: &[String]) -> Value {
+pub(crate) fn v_map<const N: usize>(items: [(&str, Value); N]) -> Mapping {
+    items.into_iter().map(|(k, v)| (v_str(k), v)).collect()
+}
+
+pub(crate) fn v_strings(items: &[String]) -> Value {
     Value::Sequence(items.iter().map(|s| v_str(s)).collect())
 }
 
@@ -1226,7 +1259,7 @@ fn str_vec(v: &Value) -> Vec<String> {
     }
 }
 
-fn push_unique(vec: &mut Vec<String>, val: &str) {
+pub(crate) fn push_unique(vec: &mut Vec<String>, val: &str) {
     if !vec.iter().any(|x| x == val) {
         vec.push(val.to_string());
     }

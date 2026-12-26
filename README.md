@@ -42,11 +42,27 @@ skipped 2:
   automation triage: no target. Set x-gh-aw.enabled: true to generate it, or x-target to name what runs it
 ```
 
+## Blueprint stages and gates
+
+By default one agent gets the whole blueprint as prompt text, and nothing enforces its gates. To run each stage as its own workflow, with real approvals:
+
+```yaml
+x-gh-aw:
+  split-stages: true
+```
+
+Each stage then uses its own worker's model, skills and permissions. A gate becomes a GitHub Actions workflow that waits for approval before the next stage starts.
+
+1. In Settings > Environments, create the environments that `compile` lists, such as `gate-plan-signoff`, and add required reviewers. The gate fails without them. Check that your GitHub plan has required reviewers for private repositories.
+2. To approve, open the waiting run. Its summary shows what the stage reported. Your approval comment goes to the next stage. Rejecting stops the work.
+
+A gate always asks, even if its `when` does not hold. It does not hold back what the stage itself produced, such as a comment or a draft pull request. See [`examples/gated-stages`](examples/gated-stages).
+
 ## Coverage
 
 Supports `factory.yaml` (v0.2.0), `workers/` + worker-scoped `skills/` (OFS §4 inheritance & shadowing), `automations/`, `stages/` + `blueprint` (stages, transitions, human gates), `runners/`, `webhooks/`, `scorers/`, `mcpServers`, `networkPolicy`, `harness.auth`, and any `gh-aw` frontmatter key under `x-gh-aw:`. Settings that cannot be applied produce a warning.
 
-Not supported: `extends`. A factory that uses it fails to load; use the Go version.
+Not supported, and an error: `extends` and `imports/` (the Go version resolves a local `extends` in `factory.yaml`), `hooks` on a generated automation, and `@every` schedules.
 
 ## Testing
 

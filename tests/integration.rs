@@ -68,59 +68,10 @@ fn load_validate_and_compile_acme_factory() {
 
 #[test]
 fn end_to_end_gh_aw_compile() {
-    let has_gh_aw = Command::new("gh")
-        .args(["aw", "version"])
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if !has_gh_aw {
-        return;
-    }
-
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/acme-factory");
     let bundle = ofs::load(&dir).expect("load");
-    let res = compiler::compile(
-        &bundle,
-        &compiler::Options {
-            default_engine: "claude".into(),
-            fork_guard: true,
-            include_scorers: true,
-            prefix: String::new(),
-        },
-    )
-    .expect("compile");
-
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let init = Command::new("git")
-        .args(["init", "-q", "-b", "main"])
-        .current_dir(tmp.path())
-        .output()
-        .expect("git init");
-    assert!(init.status.success());
-
-    let wf_dir = tmp.path().join(".github/workflows");
-    compiler::write_files(&wf_dir, &res.files).expect("write_files");
-
-    let ids: Vec<String> = res
-        .files
-        .iter()
-        .map(|f| f.rel_path.trim_end_matches(".md").to_string())
-        .collect();
-    let out = Command::new("gh")
-        .args(["aw", "compile"])
-        .args(&ids)
-        .current_dir(tmp.path())
-        .output()
-        .expect("gh aw compile");
-    assert!(
-        out.status.success(),
-        "gh aw compile failed:\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    for id in &ids {
-        assert!(wf_dir.join(format!("{id}.lock.yml")).exists());
-    }
+    let opts = compiler::Options { include_scorers: true, ..Default::default() };
+    gh_aw_compile(&compiler::compile(&bundle, &opts).expect("compile"));
 }
 
 const FACTORY: &str = "schemaVersion: \"0.2.0\"\nname: f\nrepositories: [{owner: a, name: b}]\n";
@@ -388,5 +339,273 @@ fn only_enabled_automations_are_generated() {
         if let Some(want) = want {
             assert!(res.skipped[0].reason.contains(want), "{:?}", res.skipped);
         }
+    }
+}
+
+const PUSH: &str = "triggers: [{provider: github, event: push, filter: {branches: [main]}}]";
+
+/// A factory with a foreman, planner and builder, and one automation for the foreman.
+fn blueprint_files(factory: &str, automation: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("factory.yaml", format!("{FACTORY}{factory}")),
+        ("stages/plan.md", "Write a plan.".into()),
+        ("workers/foreman/worker.md", "---\nworkerRole: foreman\n---\nCoordinate.\n".into()),
+        ("workers/planner/worker.md", "---\nworkerRole: triage\n---\nPlan carefully.\n".into()),
+        ("workers/builder/worker.md", "---\nworkerRole: implement\n---\nBuild it.\n".into()),
+        ("automations/all/automation.md", format!("---\n{PUSH}\n{automation}\n---\ndo\n")),
+    ]
+}
+
+/// Compiles a factory and returns its files and messages. Validation errors fail it.
+fn compile_valid(files: &[(&str, String)]) -> anyhow::Result<(compiler::CompileResult, String)> {
+    let files: Vec<_> = files.iter().map(|(path, content)| (*path, content.as_str())).collect();
+    let (bundle, res) = compile_files(&files)?;
+    let issues = ofs::validate(&bundle);
+    let mut messages: String = issues.iter().map(|i| format!("{i}\n")).collect();
+    anyhow::ensure!(!ofs::has_errors(&issues), "{messages}");
+    messages.extend(res.diagnostics.iter().map(|d| format!("{d}\n")));
+    Ok((res, messages))
+}
+
+fn content<'a>(res: &'a compiler::CompileResult, name: &str) -> &'a str {
+    &res.files.iter().find(|f| f.rel_path == name).unwrap_or_else(|| panic!("{name} not generated")).content
+}
+
+fn dispatch_targets(res: &compiler::CompileResult, name: &str) -> Vec<String> {
+    let fm = frontmatter(res, name);
+    serde_yaml::from_value(fm["safe-outputs"]["dispatch-workflow"]["workflows"].clone()).unwrap_or_default()
+}
+
+/// Checks that gh aw accepts the files, if it is installed.
+fn gh_aw_compile(res: &compiler::CompileResult) {
+    let run = |dir: &Path, program: &str, args: &[&str]| Command::new(program).args(args).current_dir(dir).output();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Check once: gh may install the extension on first use, which parallel tests would race.
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !INSTALLED.get_or_init(|| run(tmp.path(), "gh", &["aw", "version"]).is_ok_and(|o| o.status.success())) {
+        return;
+    }
+    run(tmp.path(), "git", &["init", "-q"]).expect("git init");
+    compiler::write_files(&tmp.path().join(".github/workflows"), &res.files).expect("write");
+    let out = run(tmp.path(), "gh", &["aw", "compile"]).expect("gh aw compile");
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    for id in res.files.iter().filter_map(|f| f.rel_path.strip_suffix(".md")) {
+        assert!(tmp.path().join(format!(".github/workflows/{id}.lock.yml")).exists(), "{id} has no lock file");
+    }
+}
+
+#[test]
+fn blueprint_becomes_prompt_text() {
+    let blueprint = "x-gh-aw: {enabled: true}
+blueprint:
+  worker: foreman
+  start: {to: [{stage: plan, when: Large.}, {stage: build, when: Small.}]}
+  stages:
+    plan:
+      worker: planner
+      prompt: {file: stages/plan.md}
+      gates: {signoff: {prompt: \"Safe?\", outputs: approved or revise}}
+      to: [{stage: build, when: Approved.}, {stage: end, when: Nothing to do.}]
+    build:
+      start: {to: code}
+      stages: {code: {worker: builder, prompt: Write the code., to: end}}
+      to: end
+";
+    let (res, messages) = compile_valid(&blueprint_files(blueprint, "")).expect("compile");
+    let all = content(&res, "all.md");
+    for want in ["Write a plan.", "Expected answer: approved or revise", "Transition to `end`", "### Stage: code", "Start at `build` when Small."] {
+        assert!(all.contains(want), "missing {want:?}:\n{all}");
+    }
+    assert!(messages.contains("plan/signoff") && messages.contains("code (builder), plan (planner)"), "{messages}");
+
+    // A stage automation runs as the stage's worker and keeps the stage's gates.
+    let (res, messages) = compile_valid(&blueprint_files(blueprint, "stage: plan")).expect("compile");
+    let one = content(&res, "all.md");
+    for want in ["Plan carefully.", "Human gate `signoff`", "Write a plan."] {
+        assert!(one.contains(want), "missing {want:?}:\n{one}");
+    }
+    assert!(!messages.contains("planner"), "{messages}");
+
+    // The blueprint belongs to its own worker.
+    let (res, messages) = compile_valid(&blueprint_files(blueprint, "worker: builder")).expect("compile");
+    assert!(!content(&res, "all.md").contains("Stage:") && messages.is_empty(), "{messages}");
+}
+
+/// all-build is allowed in x-gh-aw, but must not let the plan stage skip its gate.
+const SPLIT: &str = "x-gh-aw: {enabled: true, split-stages: true, safe-outputs: {dispatch-workflow: [all-build]}}
+blueprint:
+  worker: foreman
+  start: {to: plan}
+  stages:
+";
+const GATED_STAGES: &str = "    plan:
+      worker: planner
+      prompt: Plan it.
+      gates: {security: {prompt: \"Secure?\"}, signoff: {prompt: \"Safe?\"}}
+      to: [{stage: build, when: Ready.}, {stage: plan, when: Unclear.}, {stage: end, when: Nothing to do.}]
+    build: {worker: builder, prompt: Build it., to: review}
+    review: {worker: planner, prompt: Review it., to: [{stage: build, when: Broken.}, {stage: end, when: Good.}]}
+    unused: {prompt: x, to: end}
+";
+
+#[test]
+fn split_stages_cannot_skip_a_gate() {
+    let (res, messages) = compile_valid(&blueprint_files(&format!("{SPLIT}{GATED_STAGES}"), "")).expect("compile");
+    for (file, target) in [
+        ("all.md", "all-plan"),
+        ("all-plan.md", "all-plan-gate"),
+        ("all-build.md", "all-review"),
+        ("all-review.md", "all-build"),
+    ] {
+        assert_eq!(dispatch_targets(&res, file), [target], "{file}");
+    }
+    assert_eq!(res.files.len(), 5);
+    assert!(content(&res, "all-plan.md").contains("Plan carefully."));
+    for want in ["gate-plan-security, gate-plan-signoff", "loop through build"] {
+        assert!(messages.contains(want), "no message has {want:?}:\n{messages}");
+    }
+
+    let gate: serde_yaml::Value = serde_yaml::from_str(content(&res, "all-plan-gate.yml")).expect("yaml");
+    assert_eq!(gate["jobs"]["gate-security"]["needs"], "check");
+    assert_eq!(gate["jobs"]["gate-security"]["environment"], "gate-plan-security");
+    assert_eq!(gate["jobs"]["gate-signoff"]["needs"], "gate-security");
+    assert_eq!(gate["jobs"]["continue"]["needs"], "gate-signoff");
+    gh_aw_compile(&res);
+}
+
+#[test]
+fn issue_trigger_starts_the_first_stage_through_a_plain_workflow() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/gated-stages");
+    let bundle = ofs::load(&dir).expect("load");
+    let res = compiler::compile(&bundle, &compiler::Options::default()).expect("compile");
+    assert_eq!(res.files.len(), 5);
+    assert_eq!(dispatch_targets(&res, "issue-to-pr.md"), ["issue-to-pr-start"]);
+    let start = content(&res, "issue-to-pr-start.yml");
+    assert!(start.contains("issue-to-pr-${{ inputs.next }}.lock.yml") && start.contains("- plan"), "{start}");
+    assert!(!start.contains("aw_context"));
+    gh_aw_compile(&res);
+}
+
+#[test]
+fn invalid_blueprints_fail() {
+    for (stages, want) in [
+        ("{plan: {start: {to: x}, stages: {x: {prompt: x, to: end}}, to: end}}", "nested stages"),
+        ("{plan: {prompt: x, to: plan}}", "restart itself"),
+        ("{plan: {prompt: x}}", "has no `to`"),
+        ("{plan: {prompt: x, to: a b}, a b: {prompt: x, to: end}}", "may only"),
+        ("{plan: {prompt: {file: stages/../../x}, to: end}}", "inside the factory"),
+        ("{plan: {prompt: {fil: x}, to: end}}", "prompt must be text"),
+        ("{plan: {prompt: x, to: end}, b: {prompt: x, to: nowhere}}", "\"nowhere\""),
+        ("{plan: {worker: nobody, prompt: x, to: end}}", "\"nobody\""),
+        ("{plan: {prompt: x, to: end}, b: {extends: warp/core, to: end}}", "extends"),
+    ] {
+        let factory = format!("{}{stages}\n", SPLIT.trim_end().to_string() + " ");
+        let err = compile_valid(&blueprint_files(&factory, "")).expect_err(want);
+        assert!(format!("{err:#}").contains(want), "want {want:?}, got {err:#}");
+    }
+    let mut files = blueprint_files(&format!("{SPLIT}{GATED_STAGES}"), "");
+    files.push(("automations/all-plan/automation.md", "---\nx-gh-aw: {split-stages: false}\n---\n".into()));
+    let err = compile_valid(&files).expect_err("clash");
+    assert!(err.to_string().contains("all-plan.md"), "{err:#}");
+}
+
+/// Runs a gate script with a fake gh that prints `reply` and logs its arguments.
+#[cfg(unix)]
+fn run_gate_script(script: &str, reply: &str, gh_fails: bool, env: &[(&str, &str)]) -> (bool, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let gh = tmp.path().join("gh");
+    let exit = i32::from(gh_fails);
+    fs::write(&gh, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$GH_LOG\"\nprintf '%s\\n' \"$GH_REPLY\"\nexit {exit}\n")).expect("write");
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let log = tmp.path().join("log");
+    let path = format!("{}:{}", tmp.path().display(), std::env::var("PATH").expect("PATH"));
+    let out = Command::new("bash")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(script))
+        .env("PATH", path)
+        .env("GH_LOG", &log)
+        .env("GITHUB_STEP_SUMMARY", &log)
+        .env("GH_REPLY", reply)
+        .envs([("GITHUB_REPOSITORY", "a/b"), ("GITHUB_RUN_ID", "1"), ("GITHUB_REF_NAME", "main")])
+        .envs(env.iter().copied())
+        .output()
+        .expect("bash");
+    (out.status.success(), fs::read_to_string(&log).unwrap_or_default())
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_scripts_fail_closed() {
+    let env = [("ENVIRONMENTS", "one two"), ("QUESTIONS", "Safe?"), ("NEXT", "build"), ("CONTEXT", "# fake heading")];
+    for (reply, gh_fails, passes) in [("1", false, true), ("0", false, false), ("", false, false), ("1", true, false)] {
+        let (ok, log) = run_gate_script("gate-check.sh", reply, gh_fails, &env);
+        assert_eq!(ok, passes, "reply {reply:?}, gh fails: {gh_fails}");
+        assert!(log.contains("    # fake heading"), "{log}");
+    }
+
+    let env = [("WORKFLOW", "all-build.lock.yml"), ("CONTEXT", "$(touch pwned) @file")];
+    let (ok, log) = run_gate_script("gate-continue.sh", "approved by kim. Keep it small", false, &env);
+    assert!(ok && log.contains("context=$(touch pwned) @file") && log.contains("Keep it small"), "{log}");
+    let (ok, log) = run_gate_script("gate-continue.sh", "", true, &env);
+    assert!(!ok && !log.contains("workflow\nrun"), "must not continue without the approvals:\n{log}");
+}
+
+const SCORER: &str = "---
+name: S
+workers: [planner]
+labels: [{value: approve, score: 1.0, description: Ready.}, {value: block, score: 0}]
+passingScore: 0.8
+---
+";
+
+#[test]
+fn spec_features_compile() {
+    let on = "x-gh-aw: {enabled: true}\n";
+    let scorer = |old: &str, new: &str| ("scorers/s/scorer.md", SCORER.replace(old, new));
+    let schedule = "triggers: [{provider: schedule, event: cron_fired, schedule: {cron: \"@daily\"}}]";
+    let automation = |fm: &str| ("automations/b/automation.md", format!("---\n{fm}\n---\n"));
+    let pr = "worker: planner\ntriggers: [{provider: github, event: pull_request_opened}]";
+    // extra factory yaml, extra files, generated file, wanted text, unwanted text, message
+    for (factory, extra, file, want, not, message) in [
+        ("", vec![scorer("", ""), automation(pr)], "scorer-s.md", "`approve` (score 1): Ready.", "f: all", "pull request runs of b"),
+        ("", vec![scorer("", "")], "scorer-s.md", "", "workflow_run", "only run by hand"),
+        ("", vec![scorer("passing", "samplingRate: 0\npassing"), automation(pr)], "scorer-s.md", "", "workflow_run", ""),
+        ("", vec![scorer("passing", "samplingRate: 10\npassing"), automation(pr)], "scorer-s.md", "workflow_run", "~~", "samplingRate 10"),
+        ("", vec![automation(schedule)], "b.md", "cron: 0 0 * * *", "~~", ""),
+        ("networkPolicy: {}\n", vec![], "all.md", "network: {}", "~~", ""),
+        ("", vec![("skills/team/deep/SKILL.md", "DEEP".into()), ("skills/team/deep/a/b.sh", "x".into())], "all.md", "### Skill: deep", "~~", "not a/b.sh"),
+        ("", vec![("benchmarks/s.yaml", "name: s".into())], "all.md", "", "~~", "benchmarks are not compiled"),
+        ("nam: x\nx-mine: y\n", vec![], "all.md", "", "~~", "factory.yaml: unknown key \"nam\" is ignored"),
+    ] {
+        let mut files = blueprint_files(&format!("{on}{factory}"), "");
+        files.extend(extra);
+        let (res, messages) = compile_valid(&files).expect("compile");
+        let got = content(&res, file);
+        assert!(got.contains(want) && !got.contains(not), "want {want:?}, not {not:?}:\n{got}");
+        assert!(messages.contains(message) && !messages.contains("x-mine"), "want {message:?}:\n{messages}");
+    }
+}
+
+#[test]
+fn spec_violations_fail() {
+    let hooks = "hooks: [{format: cursor, path: /x}]";
+    let scorer = |old: &str, new: &str| ("scorers/s/scorer.md", SCORER.replace(old, new));
+    for (factory, extra, want) in [
+        (format!("{hooks}\n"), None, "hooks"),
+        ("workerDefaults: {hooks: [{format: cursor}]}\n".into(), None, "hooks"),
+        (String::new(), Some(("workers/w/worker.md", "---\nextends: shared/w\n---\n".to_string())), "extends"),
+        (String::new(), Some(("imports/a.yaml", "source: a/b".into())), "imports"),
+        (String::new(), Some(("automations/b/automation.md", "---\ntriggers: [{provider: schedule, event: cron_fired, schedule: {cron: \"@every 5m\"}}]\n---\n".into())), "@every 5m"),
+        (String::new(), Some(("automations/b/automation.md", "---\nstage: plan\nworker: builder\n---\n".into())), "cannot set worker"),
+        (String::new(), Some(scorer(", {value: block, score: 0}", "")), "at least 2"),
+        (String::new(), Some(scorer("score: 0}", "score: 0.9}")), "below passingScore"),
+        (String::new(), Some(scorer("value: block", "value: approve")), "more than once"),
+        (String::new(), Some(scorer("workers: [planner]\n", "")), "exactly one of"),
+        (String::new(), Some(scorer("workers: [planner]", "stages: [nope]")), "\"nope\""),
+    ] {
+        let mut files = blueprint_files(&format!("x-gh-aw: {{enabled: true}}\n{factory}"), "");
+        files.extend(extra);
+        let err = compile_valid(&files).expect_err(want);
+        assert!(format!("{err:#}").contains(want), "want {want:?}, got {err:#}");
     }
 }
