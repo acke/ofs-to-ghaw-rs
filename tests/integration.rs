@@ -74,6 +74,29 @@ fn end_to_end_gh_aw_compile() {
     gh_aw_compile(&compiler::compile(&bundle, &opts).expect("compile"));
 }
 
+#[test]
+fn push_without_branch_filter_runs_on_every_ref() {
+    let factory = format!("{FACTORY}{ENABLED}");
+    let automation = |filter: &str| format!("---\ntriggers: [{{provider: github, event: push{filter}}}]\n---\ndo\n");
+    let (_, res) = compile_files(&[
+        ("factory.yaml", &factory),
+        ("workers/f/worker.md", FOREMAN),
+        ("automations/unfiltered/automation.md", &automation("")),
+        ("automations/paths/automation.md", &automation(", filter: {paths: [src/**]}")),
+        ("automations/branches/automation.md", &automation(", filter: {branches: [main]}")),
+    ])
+    .expect("compile");
+    for (file, want) in [
+        ("unfiltered.md", "{branches: ['**'], tags: ['**']}"),
+        ("paths.md", "{branches: ['**'], tags: ['**'], paths: [src/**]}"),
+        ("branches.md", "{branches: [main]}"),
+    ] {
+        let want: serde_yaml::Value = serde_yaml::from_str(want).expect("yaml");
+        assert_eq!(frontmatter(&res, file)["on"]["push"], want, "{file}");
+    }
+    gh_aw_compile(&res);
+}
+
 const FACTORY: &str = "schemaVersion: \"0.2.0\"\nname: f\nrepositories: [{owner: a, name: b}]\n";
 const ENABLED: &str = "x-gh-aw: {enabled: true}\n";
 const FOREMAN: &str = "---\nworkerRole: foreman\n---\n";
