@@ -184,7 +184,7 @@ fn trigger_filters_guard_each_trigger() {
     );
     assert_eq!(
         fm["if"],
-        "${{ github.repository == 'a/b' && (github.event.label.name == 'x' || github.event.label.name == 'it''s') }}"
+        "${{ github.repository == 'a/b' && (github.event.label.name == 'it''s' || github.event.label.name == 'x') }}"
     );
     assert!(diags.is_empty(), "{diags:?}");
 
@@ -401,6 +401,26 @@ fn only_enabled_automations_are_generated() {
         if let Some(want) = want {
             assert!(res.skipped[0].reason.contains(want), "{:?}", res.skipped);
         }
+    }
+}
+
+#[test]
+fn on_override_replaces_triggers_that_cannot_be_merged() {
+    let triggers = "triggers: [{provider: github, event: push, filter: {branches: [main]}}, {provider: github, event: push, filter: {paths: [a/**]}}]";
+    let factory = format!(
+        "{FACTORY}{ENABLED}blueprint:\n  worker: f\n  start: {{to: plan}}\n  stages:\n    plan: {{worker: f, prompt: x, to: end}}\n"
+    );
+    for split in [false, true] {
+        let automation = format!("---\nx-gh-aw: {{split-stages: {split}, on: {{push: {{branches: [dev]}}}}}}\n{triggers}\n---\ndo\n");
+        let (_, res) = compile_files(&[
+            ("factory.yaml", &factory),
+            ("workers/f/worker.md", FOREMAN),
+            ("automations/a/automation.md", &automation),
+        ])
+        .unwrap_or_else(|err| panic!("split-stages {split}: {err:#}"));
+        let on = frontmatter(&res, "a.md")["on"].clone();
+        let want: serde_yaml::Value = serde_yaml::from_str("push: {branches: [dev]}").expect("yaml");
+        assert_eq!(on, want, "split-stages {split}");
     }
 }
 

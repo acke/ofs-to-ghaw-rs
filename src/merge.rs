@@ -1,14 +1,17 @@
 use std::collections::BTreeMap;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 
-use crate::compiler::{TriggerGuard, push_unique};
+use crate::compiler::push_unique;
 
 pub(crate) type Filters = BTreeMap<&'static str, Vec<String>>;
 
 /// What one trigger contributes to an event that has a single filter block.
 pub(crate) struct Alternative {
-    pub guard: TriggerGuard,
+    /// How the author can find the trigger, for errors.
+    pub trigger: String,
+    /// What the `if:` guard is rendered from, in normal form.
+    pub when: Filters,
     /// An absent key matches everything.
     pub filters: Filters,
 }
@@ -16,8 +19,7 @@ pub(crate) struct Alternative {
 impl Alternative {
     /// Whether this fires whenever `other` does.
     fn covers(&self, other: &Self) -> bool {
-        self.guard.event == other.guard.event
-            && subset(&self.guard.conds, &other.guard.conds)
+        self.when.iter().all(|(key, values)| other.when.get(key) == Some(values))
             && self.filters.iter().all(|(key, values)| {
                 other.filters.get(key).is_some_and(|theirs| {
                     same_list(theirs, values) || !negated(values) && !negated(theirs) && subset(theirs, values)
@@ -30,6 +32,18 @@ impl Alternative {
 /// them. It is exact if, once covered triggers are dropped, the rest differ only in the guard or
 /// in one filter. Anything else is an error rather than a wider or narrower run.
 pub(crate) fn merge_filters(event: &str, alts: &[Alternative]) -> Result<Filters> {
+    if event == "workflow_run" {
+        let unnamed = |a: &&Alternative| !a.filters.contains_key("workflows");
+        if let Some(a) = alts.iter().find(unnamed)
+            && !alts.iter().all(|a| unnamed(&a))
+        {
+            bail!(
+                "on.{event}: trigger {} has no filter.workflows, so it means every workflow, which GitHub cannot express; name its workflows",
+                a.trigger
+            );
+        }
+    }
+
     let mut kept: Vec<&Alternative> = Vec::new();
     for a in alts {
         if !kept.iter().any(|k| k.covers(a)) {
@@ -38,37 +52,62 @@ pub(crate) fn merge_filters(event: &str, alts: &[Alternative]) -> Result<Filters
         }
     }
 
-    let mut merged = Filters::new();
-    for a in &kept {
-        for (key, values) in &a.filters {
-            let list = merged.entry(key).or_default();
-            for v in values {
-                push_unique(list, v);
-            }
-        }
-    }
-
-    let mut differ: Vec<&str> = Vec::new();
     let first = kept[0];
-    if kept.iter().any(|a| a.guard.event != first.guard.event || !same_list(&a.guard.conds, &first.guard.conds)) {
-        differ.push("if");
-    }
-    for (key, values) in &merged {
-        if kept.iter().any(|a| !same_list(list(a, key), list(first, key))) {
-            if negated(values) {
-                bail!("on.{event}: triggers have different {key} with negated patterns, which cannot be combined; split them into separate automations");
-            }
-            differ.push(key);
+    let mut differ: Vec<&str> = ["type", "merged", "labels", "repos"]
+        .into_iter()
+        .filter(|key| kept.iter().any(|a| a.when.get(key) != first.when.get(key)))
+        .collect();
+    // The guard ORs the triggers, so all it holds counts as one difference.
+    let guards = differ.len().min(1);
+
+    let mut merged = first.filters.clone();
+    let mut filters = 0;
+    for key in ["branches", "paths", "workflows"] {
+        if kept.iter().all(|a| same_list(list(&a.filters, key), list(&first.filters, key))) {
+            continue;
         }
+        let mut union = Vec::new();
+        for v in kept.iter().flat_map(|a| list(&a.filters, key)) {
+            push_unique(&mut union, v);
+        }
+        if negated(&union) {
+            return Err(clash(event, &kept, &format!("have different {key} with negated patterns, which cannot be combined")));
+        }
+        merged.insert(key, union);
+        differ.push(key);
+        filters += 1;
     }
-    if differ.len() > 1 {
-        bail!("on.{event}: triggers differ in {}, which one filter block cannot combine without changing when the workflow runs; split them into separate automations", differ.join(" and "));
+    if guards + filters > 1 {
+        let problem = format!(
+            "differ in {}, which one filter block cannot combine without changing when the workflow runs",
+            and_list(&differ)
+        );
+        return Err(clash(event, &kept, &problem));
     }
     Ok(merged)
 }
 
-fn list<'a>(a: &'a Alternative, key: &str) -> &'a [String] {
-    a.filters.get(key).map(Vec::as_slice).unwrap_or_default()
+fn clash(event: &str, alts: &[&Alternative], problem: &str) -> anyhow::Error {
+    let names: Vec<&str> = alts.iter().map(|a| a.trigger.as_str()).collect();
+    anyhow!(
+        "on.{event}: triggers {} {problem}; make them agree, set x-gh-aw.on.{event}, or split them into separate automations (an event that matches several of them then starts several runs)",
+        and_list(&names)
+    )
+}
+
+fn and_list(items: &[&str]) -> String {
+    match items {
+        [rest @ .., before, last] => {
+            let mut head = rest.to_vec();
+            head.push(before);
+            format!("{} and {last}", head.join(", "))
+        }
+        _ => items.concat(),
+    }
+}
+
+fn list<'a>(filters: &'a Filters, key: &str) -> &'a [String] {
+    filters.get(key).map(Vec::as_slice).unwrap_or_default()
 }
 
 fn subset(a: &[String], b: &[String]) -> bool {
