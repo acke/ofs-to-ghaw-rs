@@ -97,6 +97,45 @@ fn push_without_branch_filter_runs_on_every_ref() {
     gh_aw_compile(&res);
 }
 
+/// `trigger_cases.yaml` is shared with ofs-to-ghaw.
+#[test]
+fn trigger_cases() {
+    let cases: Vec<serde_yaml::Value> = serde_yaml::from_str(include_str!("trigger_cases.yaml")).expect("cases");
+    let factory = format!("{FACTORY}{ENABLED}");
+    let mut failures = Vec::new();
+    let mut accepted = Vec::new();
+    for case in &cases {
+        let name = case["name"].as_str().expect("name");
+        let triggers = serde_yaml::to_string(&case["triggers"]).expect("triggers");
+        let automation = format!("---\ntriggers:\n{triggers}---\ndo\n");
+        let compiled = compile_files(&[
+            ("factory.yaml", &factory),
+            ("workers/f/worker.md", FOREMAN),
+            ("automations/a/automation.md", &automation),
+        ]);
+        let res = match (compiled, case["error"].as_str()) {
+            (Err(err), Some(want)) if format!("{err:#}").contains(want) => continue,
+            (Ok((_, res)), None) => res,
+            (other, _) => {
+                let got = other.map(|(_, res)| frontmatter(&res, "a.md")["on"].clone());
+                failures.push(format!("{name}: {got:?}"));
+                continue;
+            }
+        };
+        let fm = frontmatter(&res, "a.md");
+        let warnings = res.diagnostics.iter().filter(|d| d.level == "warning").count() as u64;
+        if fm["on"] != case["on"] || fm.get("if") != case.get("if") || warnings != case["warnings"].as_u64().unwrap_or(0) {
+            failures.push(format!("{name}: on {:?} if {:?} warnings {warnings}", fm["on"], fm.get("if")));
+        }
+        accepted.extend(res.files.into_iter().map(|mut f| {
+            f.rel_path = format!("{name}.md");
+            f
+        }));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    gh_aw_compile(&compiler::CompileResult { files: accepted, ..Default::default() });
+}
+
 const FACTORY: &str = "schemaVersion: \"0.2.0\"\nname: f\nrepositories: [{owner: a, name: b}]\n";
 const ENABLED: &str = "x-gh-aw: {enabled: true}\n";
 const FOREMAN: &str = "---\nworkerRole: foreman\n---\n";

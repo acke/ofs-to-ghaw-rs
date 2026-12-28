@@ -1,4 +1,5 @@
 use crate::blueprint;
+use crate::merge::{Alternative, Filters, merge_filters};
 use crate::ofs::{Automation, EffectiveConfig, FactoryBundle, McpServerEntry, NetworkPolicy, Scorer, merge_ghaw};
 use crate::stages::{Handoff, WorkflowRun, context_input, plan_runs};
 use anyhow::{Context, Result, bail};
@@ -175,10 +176,10 @@ struct TriggerCompiled {
 }
 
 /// The `if:` contribution of one trigger: the event it fires on and its filter conditions.
-#[derive(Default)]
-struct TriggerGuard {
-    event: String,
-    conds: Vec<String>,
+#[derive(Default, Clone)]
+pub(crate) struct TriggerGuard {
+    pub event: String,
+    pub conds: Vec<String>,
 }
 
 impl TriggerGuard {
@@ -235,7 +236,7 @@ fn compile_triggers(a: &Automation, fork_guard: bool) -> Result<TriggerCompiled>
     let mut diagnostics = Vec::new();
     let mut is_pr = false;
     let mut pr_types: Vec<String> = Vec::new();
-    let mut pr_paths: Vec<String> = Vec::new();
+    let mut alts: BTreeMap<&str, Vec<Alternative>> = BTreeMap::new();
     let mut issue_types: Vec<String> = Vec::new();
     let mut schedules: Vec<Value> = Vec::new();
     let mut dispatch_types: Vec<String> = Vec::new();
@@ -244,6 +245,9 @@ fn compile_triggers(a: &Automation, fork_guard: bool) -> Result<TriggerCompiled>
     for t in &a.triggers {
         let mut g = TriggerGuard::default();
         let mut used: Vec<&str> = Vec::new();
+        // Set for an event whose filters are merged across triggers.
+        let mut event = None;
+        let mut filters = Filters::new();
 
         match t.provider.as_str() {
             "github" => {
@@ -267,9 +271,7 @@ fn compile_triggers(a: &Automation, fork_guard: bool) -> Result<TriggerCompiled>
                     let paths = filter_str_vec(&t.filter, "paths");
                     if !paths.is_empty() {
                         used.push("paths");
-                    }
-                    for p in &paths {
-                        push_unique(&mut pr_paths, p);
+                        filters.insert("paths", paths.clone());
                     }
                     // A lone label trigger is gh-aw's idiomatic label_command.
                     if a.triggers.len() == 1 && action == "labeled" && !labels.is_empty() && paths.is_empty() {
@@ -280,6 +282,7 @@ fn compile_triggers(a: &Automation, fork_guard: bool) -> Result<TriggerCompiled>
                         on.insert(v_str("label_command"), Value::Mapping(lc));
                     } else {
                         push_unique(&mut pr_types, action);
+                        event = Some("pull_request");
                         g.add_labels(&labels, action, "github.event.pull_request");
                     }
                 } else if let Some(action) = issue_action(&t.event) {
@@ -289,7 +292,7 @@ fn compile_triggers(a: &Automation, fork_guard: bool) -> Result<TriggerCompiled>
                     g.add_labels(&labels, action, "github.event.issue");
                 } else {
                     // Events configured by an `on:` block plus the filters it takes natively.
-                    let (name, types, native): (&str, &[&str], &[&str]) = match t.event.as_str() {
+                    let (name, types, native): (&str, &[&str], &[&'static str]) = match t.event.as_str() {
                         "issue_comment_created" => ("issue_comment", &["created"], &[]),
                         "push" => ("push", &[], &["branches", "paths"]),
                         "release_published" => ("release", &["published"], &[]),
@@ -302,27 +305,24 @@ fn compile_triggers(a: &Automation, fork_guard: bool) -> Result<TriggerCompiled>
                         g.event = dispatch_event(&ev_type);
                         diagnostics.push(warning(&a.slug, format!("unmapped GitHub event {:?} compiled to repository_dispatch", t.event)));
                     } else {
-                        let mut m = Mapping::new();
-                        if !types.is_empty() {
-                            m.insert(v_str("types"), v_str_seq(types));
-                        }
+                        g.event = format!("github.event_name == '{name}'");
                         if name == "workflow_run" {
-                            m.insert(v_str("branches"), v_str_seq(&["main"]));
+                            filters.insert("branches", vec!["main".into()]);
                         }
                         for key in native {
                             let values = filter_str_vec(&t.filter, key);
                             if !values.is_empty() {
                                 used.push(key);
-                                m.insert(v_str(key), v_strings(&values));
+                                filters.insert(key, values);
                             }
                         }
-                        // gh-aw rejects a push with no ref filter. These match every ref, as an absent filter does.
-                        if name == "push" && !m.contains_key("branches") {
-                            m.insert(v_str("branches"), v_str_seq(&["**"]));
-                            m.insert(v_str("tags"), v_str_seq(&["**"]));
+                        if !native.is_empty() {
+                            event = Some(name);
+                        } else {
+                            let mut m = Mapping::new();
+                            m.insert(v_str("types"), v_str_seq(types));
+                            on.insert(v_str(name), Value::Mapping(m));
                         }
-                        on.insert(v_str(name), Value::Mapping(m));
-                        g.event = format!("github.event_name == '{name}'");
                         if name == "issue_comment" {
                             used.push(label_key);
                             g.add_labels(&labels, "created", "github.event.issue");
@@ -370,16 +370,32 @@ fn compile_triggers(a: &Automation, fork_guard: bool) -> Result<TriggerCompiled>
                 ),
             ));
         }
+        if let Some(event) = event {
+            alts.entry(event).or_default().push(Alternative { guard: g.clone(), filters });
+        }
         guards.push(g);
     }
 
-    if !pr_types.is_empty() {
+    for (event, alternatives) in &alts {
         let mut m = Mapping::new();
-        m.insert(v_str("types"), v_strings(&pr_types));
-        if !pr_paths.is_empty() {
-            m.insert(v_str("paths"), v_strings(&pr_paths));
+        match *event {
+            "pull_request" => {
+                m.insert(v_str("types"), v_strings(&pr_types));
+            }
+            "workflow_run" => {
+                m.insert(v_str("types"), v_str_seq(&["completed"]));
+            }
+            _ => {}
         }
-        on.insert(v_str("pull_request"), Value::Mapping(m));
+        for (key, values) in merge_filters(event, alternatives)? {
+            m.insert(v_str(key), v_strings(&values));
+        }
+        // gh-aw rejects a push with no ref filter. These match every ref, as an absent filter does.
+        if *event == "push" && !m.contains_key("branches") {
+            m.insert(v_str("branches"), v_str_seq(&["**"]));
+            m.insert(v_str("tags"), v_str_seq(&["**"]));
+        }
+        on.insert(v_str(event), Value::Mapping(m));
     }
     if !issue_types.is_empty() {
         let mut m = Mapping::new();
