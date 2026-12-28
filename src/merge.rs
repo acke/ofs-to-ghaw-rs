@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, anyhow, bail};
 
-use crate::compiler::{TriggerGuard, push_unique};
+use crate::compiler::push_unique;
 
 pub(crate) type Filters = BTreeMap<&'static str, Vec<String>>;
 
@@ -10,8 +10,7 @@ pub(crate) type Filters = BTreeMap<&'static str, Vec<String>>;
 pub(crate) struct Alternative {
     /// How the author can find the trigger, for errors.
     pub trigger: String,
-    pub guard: TriggerGuard,
-    /// What the `if:` guard was built from, as the author wrote it.
+    /// What the `if:` guard is rendered from, in normal form.
     pub when: Filters,
     /// An absent key matches everything.
     pub filters: Filters,
@@ -20,8 +19,7 @@ pub(crate) struct Alternative {
 impl Alternative {
     /// Whether this fires whenever `other` does.
     fn covers(&self, other: &Self) -> bool {
-        self.guard.event == other.guard.event
-            && subset(&self.guard.conds, &other.guard.conds)
+        self.when.iter().all(|(key, values)| other.when.get(key) == Some(values))
             && self.filters.iter().all(|(key, values)| {
                 other.filters.get(key).is_some_and(|theirs| {
                     same_list(theirs, values) || !negated(values) && !negated(theirs) && subset(theirs, values)
@@ -57,7 +55,7 @@ pub(crate) fn merge_filters(event: &str, alts: &[Alternative]) -> Result<Filters
     let first = kept[0];
     let mut differ: Vec<&str> = ["type", "merged", "labels", "repos"]
         .into_iter()
-        .filter(|key| kept.iter().any(|a| !same_list(list(&a.when, key), list(&first.when, key))))
+        .filter(|key| kept.iter().any(|a| a.when.get(key) != first.when.get(key)))
         .collect();
     // The guard ORs the triggers, so all it holds counts as one difference.
     let guards = differ.len().min(1);

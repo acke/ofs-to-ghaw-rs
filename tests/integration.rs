@@ -184,7 +184,7 @@ fn trigger_filters_guard_each_trigger() {
     );
     assert_eq!(
         fm["if"],
-        "${{ github.repository == 'a/b' && (github.event.label.name == 'x' || github.event.label.name == 'it''s') }}"
+        "${{ github.repository == 'a/b' && (github.event.label.name == 'it''s' || github.event.label.name == 'x') }}"
     );
     assert!(diags.is_empty(), "{diags:?}");
 

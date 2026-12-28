@@ -155,7 +155,7 @@ fn compiled(res: &TriggerCompiled, e: &Event) -> bool {
 
 fn events() -> Vec<Event> {
     let mut events = Vec::new();
-    for repo in ["o/a", "o/b"] {
+    for repo in ["o/a", "o/b", "o/c"] {
         for path in ["a/x", "a/y", "b/x"] {
             let base = Event { repo, path, ..Default::default() };
             for branch in ["main", "dev", "release/1"] {
@@ -189,6 +189,26 @@ impl Random {
         from[self.below(from.len())]
     }
 
+    /// Asks for the same as `t` with its lists reordered and repeated, and may then drop
+    /// one filter, so that equal lists written differently meet often.
+    fn rewritten(&mut self, t: &Trigger) -> Trigger {
+        let mut t = t.clone();
+        for value in t.filter.values_mut() {
+            let mut list = str_vec(value);
+            if !list.iter().any(|p| p.starts_with('!')) {
+                list.reverse();
+                if self.below(2) == 0 {
+                    list.push(list[0].clone());
+                }
+                *value = v_strings(&list);
+            }
+        }
+        if self.below(2) == 0 {
+            t.filter.remove(["paths", "branches"][self.below(2)]);
+        }
+        t
+    }
+
     /// Sets the filter to one of the lists, one time in three.
     fn list(&mut self, trigger: &mut Trigger, key: &str, from: &[&[&str]]) {
         if self.below(3) == 0 {
@@ -200,19 +220,26 @@ impl Random {
 
 #[test]
 fn merged_triggers_fire_exactly_when_declared() {
-    const PATHS: &[&[&str]] = &[&["a/**"], &["b/**"], &["a/**", "!a/y"]];
+    // Several entries, reordered and repeated: the same set must be treated as the same filter.
+    const PATHS: &[&[&str]] = &[&["a/**"], &["b/**"], &["a/**", "b/**"], &["b/**", "a/**", "b/**"], &["a/**", "!a/y"], &["a/**", "!a/y", "a/**"]];
+    const REPOS: &[&[&str]] = &[&["o/a"], &["o/b"], &["o/a", "o/b"], &["o/b", "o/a"], &["o/a", "o/a"]];
+    const LABELS: &[&[&str]] = &[&["bug"], &["docs"], &["bug", "docs"], &["docs", "bug"], &["bug", "bug"]];
+    const WORKFLOWS: &[&[&str]] = &[&["ci"], &["lint"], &["ci", "lint"], &["lint", "ci"], &["ci", "ci"]];
+    const BRANCHES: &[&[&str]] = &[&["main"], &["dev"], &["main", "dev"], &["dev", "main"], &["main", "main"]];
+    const PUSH_BRANCHES: &[&[&str]] = &[&["main"], &["dev"], &["main", "dev"], &["dev", "main"], &["main", "main"], &["release/**", "!release/1"], &["release/**", "!release/1", "release/**"]];
     let events = events();
     let mut r = Random(1);
     let mut compiled_sets = 0;
     for set in 0..1000 {
         let kind = r.pick(&["push", "pull_request", "workflow_run"]);
+        let mut previous: Option<Trigger> = None;
         let triggers: Vec<Trigger> = (0..1 + r.below(3))
             .map(|_| {
                 let mut t = Trigger { provider: "github".into(), event: kind.into(), ..Default::default() };
-                r.list(&mut t, "repos", &[&["o/a"], &["o/b"]]);
+                r.list(&mut t, "repos", REPOS);
                 match kind {
                     "push" => {
-                        r.list(&mut t, "branches", &[&["main"], &["dev"], &["release/**", "!release/1"]]);
+                        r.list(&mut t, "branches", PUSH_BRANCHES);
                         r.list(&mut t, "paths", PATHS);
                     }
                     "pull_request" => {
@@ -221,15 +248,21 @@ fn merged_triggers_fire_exactly_when_declared() {
                         // Labels on "labeled" alone, so that no condition needs contains().
                         if r.below(3) == 0 {
                             t.event = "pull_request_labeled".into();
-                            t.filter.insert("labels".into(), v_str_seq(&[r.pick(&["bug", "docs"])]));
+                            t.filter.insert("labels".into(), v_str_seq(LABELS[r.below(LABELS.len())]));
                         }
                     }
                     _ => {
                         t.event = "workflow_run_completed".into();
-                        t.filter.insert("workflows".into(), v_str_seq(&[r.pick(&["ci", "lint"])]));
-                        r.list(&mut t, "branches", &[&["main"], &["dev"]]);
+                        t.filter.insert("workflows".into(), v_str_seq(WORKFLOWS[r.below(WORKFLOWS.len())]));
+                        r.list(&mut t, "branches", BRANCHES);
                     }
                 }
+                if let Some(p) = &previous
+                    && r.below(2) == 0
+                {
+                    t = r.rewritten(p);
+                }
+                previous = Some(t.clone());
                 t
             })
             .collect();

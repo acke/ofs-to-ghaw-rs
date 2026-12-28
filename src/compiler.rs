@@ -176,10 +176,10 @@ struct TriggerCompiled {
 }
 
 /// The `if:` contribution of one trigger: the event it fires on and its filter conditions.
-#[derive(Default, Clone)]
-pub(crate) struct TriggerGuard {
-    pub event: String,
-    pub conds: Vec<String>,
+#[derive(Default)]
+struct TriggerGuard {
+    event: String,
+    conds: Vec<String>,
 }
 
 impl TriggerGuard {
@@ -253,13 +253,14 @@ fn compile_triggers(a: &Automation, fork_guard: bool, replaced: &[&str]) -> Resu
 
         match t.provider.as_str() {
             "github" => {
-                let repos = filter_str_vec(&t.filter, "repos");
+                let repos = normalise(filter_str_vec(&t.filter, "repos"));
                 if !repos.is_empty() {
                     used.push("repos");
                     when.insert("repos", repos.clone());
                     g.conds.push(any_of(&repos, |r| format!("github.repository == '{r}'")));
                 }
                 let (labels, label_key) = label_filter(&t.filter);
+                let labels = normalise(labels);
 
                 if let Some(action) = pr_action(&t.event) {
                     is_pr = true;
@@ -386,7 +387,7 @@ fn compile_triggers(a: &Automation, fork_guard: bool, replaced: &[&str]) -> Resu
         }
         if let Some(event) = event {
             let trigger = format!("{} ({})", i + 1, t.event);
-            alts.entry(event).or_default().push(Alternative { trigger, guard: g.clone(), when, filters });
+            alts.entry(event).or_default().push(Alternative { trigger, when, filters });
         }
         guards.push(g);
     }
@@ -758,8 +759,6 @@ fn has_write_output(so: &Mapping) -> bool {
     })
 }
 
-/// Overlays x-gh-aw on the compiled frontmatter. compile_engine has already resolved
-/// engine; enabled, fork-guard, protected-files and split-stages are compiler settings.
 /// The merged trigger events whose compiled block is discarded: a stage runs on dispatch
 /// only, and x-gh-aw.on replaces a block per event, or all of `on`.
 fn replaced_events(ext: &Mapping, stage: bool) -> Vec<&'static str> {
@@ -772,6 +771,8 @@ fn replaced_events(ext: &Mapping, stage: bool) -> Vec<&'static str> {
     }
 }
 
+/// Overlays x-gh-aw on the compiled frontmatter. compile_engine has already resolved
+/// engine; enabled, fork-guard, protected-files and split-stages are compiler settings.
 fn apply_extension(fm: &Mapping, ext: &Mapping) -> Mapping {
     let mut ext = ext.clone();
     for k in ["enabled", "engine", "fork-guard", "protected-files", "split-stages"] {
@@ -1310,6 +1311,13 @@ fn str_vec(v: &Value) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// Returns the values as a set, so that equal filters compare and render alike.
+fn normalise(mut values: Vec<String>) -> Vec<String> {
+    values.sort();
+    values.dedup();
+    values
 }
 
 pub(crate) fn push_unique(vec: &mut Vec<String>, val: &str) {
