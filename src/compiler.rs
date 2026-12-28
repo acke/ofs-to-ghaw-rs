@@ -316,6 +316,11 @@ fn compile_triggers(a: &Automation, fork_guard: bool) -> Result<TriggerCompiled>
                                 m.insert(v_str(key), v_strings(&values));
                             }
                         }
+                        // gh-aw rejects a push with no ref filter. These match every ref, as an absent filter does.
+                        if name == "push" && !m.contains_key("branches") {
+                            m.insert(v_str("branches"), v_str_seq(&["**"]));
+                            m.insert(v_str("tags"), v_str_seq(&["**"]));
+                        }
                         on.insert(v_str(name), Value::Mapping(m));
                         g.event = format!("github.event_name == '{name}'");
                         if name == "issue_comment" {
