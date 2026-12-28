@@ -231,7 +231,8 @@ fn issue_action(event: &str) -> Option<&'static str> {
     })
 }
 
-fn compile_triggers(a: &Automation, fork_guard: bool) -> Result<TriggerCompiled> {
+/// The caller overwrites the blocks of the `replaced` events, so their triggers need not be combined.
+fn compile_triggers(a: &Automation, fork_guard: bool, replaced: &[&str]) -> Result<TriggerCompiled> {
     let mut on = Mapping::new();
     let mut diagnostics = Vec::new();
     let mut is_pr = false;
@@ -242,7 +243,8 @@ fn compile_triggers(a: &Automation, fork_guard: bool) -> Result<TriggerCompiled>
     let mut dispatch_types: Vec<String> = Vec::new();
     let mut guards: Vec<TriggerGuard> = Vec::new();
 
-    for t in &a.triggers {
+    for (i, t) in a.triggers.iter().enumerate() {
+        let mut when = Filters::new();
         let mut g = TriggerGuard::default();
         let mut used: Vec<&str> = Vec::new();
         // Set for an event whose filters are merged across triggers.
@@ -254,12 +256,14 @@ fn compile_triggers(a: &Automation, fork_guard: bool) -> Result<TriggerCompiled>
                 let repos = filter_str_vec(&t.filter, "repos");
                 if !repos.is_empty() {
                     used.push("repos");
+                    when.insert("repos", repos.clone());
                     g.conds.push(any_of(&repos, |r| format!("github.repository == '{r}'")));
                 }
                 let (labels, label_key) = label_filter(&t.filter);
 
                 if let Some(action) = pr_action(&t.event) {
                     is_pr = true;
+                    when.insert("type", vec![action.into()]);
                     used.push(label_key);
                     g.event = format!("github.event_name == 'pull_request' && github.event.action == '{action}'");
                     if fork_guard {
@@ -267,6 +271,7 @@ fn compile_triggers(a: &Automation, fork_guard: bool) -> Result<TriggerCompiled>
                     }
                     if t.event == "pull_request_merged" {
                         g.conds.push("github.event.pull_request.merged == true".into());
+                        when.insert("merged", vec!["true".into()]);
                     }
                     let paths = filter_str_vec(&t.filter, "paths");
                     if !paths.is_empty() {
@@ -283,6 +288,9 @@ fn compile_triggers(a: &Automation, fork_guard: bool) -> Result<TriggerCompiled>
                     } else {
                         push_unique(&mut pr_types, action);
                         event = Some("pull_request");
+                        if !labels.is_empty() {
+                            when.insert("labels", labels.clone());
+                        }
                         g.add_labels(&labels, action, "github.event.pull_request");
                     }
                 } else if let Some(action) = issue_action(&t.event) {
@@ -307,6 +315,12 @@ fn compile_triggers(a: &Automation, fork_guard: bool) -> Result<TriggerCompiled>
                     } else {
                         g.event = format!("github.event_name == '{name}'");
                         if name == "workflow_run" {
+                            if filter_str_vec(&t.filter, "branches").is_empty() && !replaced.contains(&name) {
+                                diagnostics.push(warning(&a.slug, format!(
+                                    "trigger {}/{}: no filter.branches, so it only runs for runs on main; name other branches in filter.branches, such as [main, \"release/**\"] (gh-aw rejects a wildcard-only list)",
+                                    t.provider, t.event
+                                )));
+                            }
                             filters.insert("branches", vec!["main".into()]);
                         }
                         for key in native {
@@ -371,13 +385,18 @@ fn compile_triggers(a: &Automation, fork_guard: bool) -> Result<TriggerCompiled>
             ));
         }
         if let Some(event) = event {
-            alts.entry(event).or_default().push(Alternative { guard: g.clone(), filters });
+            let trigger = format!("{} ({})", i + 1, t.event);
+            alts.entry(event).or_default().push(Alternative { trigger, guard: g.clone(), when, filters });
         }
         guards.push(g);
     }
 
     for (event, alternatives) in &alts {
         let mut m = Mapping::new();
+        if replaced.contains(event) {
+            on.insert(v_str(event), Value::Mapping(m));
+            continue;
+        }
         match *event {
             "pull_request" => {
                 m.insert(v_str("types"), v_strings(&pr_types));
@@ -741,6 +760,18 @@ fn has_write_output(so: &Mapping) -> bool {
 
 /// Overlays x-gh-aw on the compiled frontmatter. compile_engine has already resolved
 /// engine; enabled, fork-guard, protected-files and split-stages are compiler settings.
+/// The merged trigger events whose compiled block is discarded: a stage runs on dispatch
+/// only, and x-gh-aw.on replaces a block per event, or all of `on`.
+fn replaced_events(ext: &Mapping, stage: bool) -> Vec<&'static str> {
+    let all = ["pull_request", "push", "workflow_run"];
+    match ext.get("on") {
+        _ if stage => all.to_vec(),
+        None => Vec::new(),
+        Some(Value::Mapping(on)) => all.into_iter().filter(|event| on.contains_key(v_str(event))).collect(),
+        Some(_) => all.to_vec(),
+    }
+}
+
 fn apply_extension(fm: &Mapping, ext: &Mapping) -> Mapping {
     let mut ext = ext.clone();
     for k in ["enabled", "engine", "fork-guard", "protected-files", "split-stages"] {
@@ -835,8 +866,9 @@ fn compile_automation(
         Some(v) => bail!("x-gh-aw.fork-guard must be true or false, got {v:?}"),
     };
     let protected = protected_files(&eff.x_gh_aw)?;
-    let mut trig = compile_triggers(a, fork_guard)?;
-    if handoff.is_some_and(|h| h.stage) {
+    let stage = handoff.is_some_and(|h| h.stage);
+    let mut trig = compile_triggers(a, fork_guard, &replaced_events(&eff.x_gh_aw, stage))?;
+    if stage {
         trig.on = v_map([("workflow_dispatch", v_map([("inputs", v_map([("context", context_input())]).into())]).into())]);
     }
     diags.extend(trig.diagnostics);
@@ -1289,3 +1321,6 @@ pub(crate) fn push_unique(vec: &mut Vec<String>, val: &str) {
 fn sanitize_event(s: &str) -> String {
     s.trim().to_lowercase().replace(['_', ' '], "-")
 }
+
+#[cfg(test)]
+mod property_test;

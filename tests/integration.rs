@@ -404,6 +404,26 @@ fn only_enabled_automations_are_generated() {
     }
 }
 
+#[test]
+fn on_override_replaces_triggers_that_cannot_be_merged() {
+    let triggers = "triggers: [{provider: github, event: push, filter: {branches: [main]}}, {provider: github, event: push, filter: {paths: [a/**]}}]";
+    let factory = format!(
+        "{FACTORY}{ENABLED}blueprint:\n  worker: f\n  start: {{to: plan}}\n  stages:\n    plan: {{worker: f, prompt: x, to: end}}\n"
+    );
+    for split in [false, true] {
+        let automation = format!("---\nx-gh-aw: {{split-stages: {split}, on: {{push: {{branches: [dev]}}}}}}\n{triggers}\n---\ndo\n");
+        let (_, res) = compile_files(&[
+            ("factory.yaml", &factory),
+            ("workers/f/worker.md", FOREMAN),
+            ("automations/a/automation.md", &automation),
+        ])
+        .unwrap_or_else(|err| panic!("split-stages {split}: {err:#}"));
+        let on = frontmatter(&res, "a.md")["on"].clone();
+        let want: serde_yaml::Value = serde_yaml::from_str("push: {branches: [dev]}").expect("yaml");
+        assert_eq!(on, want, "split-stages {split}");
+    }
+}
+
 const PUSH: &str = "triggers: [{provider: github, event: push, filter: {branches: [main]}}]";
 
 /// A factory with a foreman, planner and builder, and one automation for the foreman.
